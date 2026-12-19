@@ -31,3 +31,14 @@ bob codex --solid --out assembly.glb --render review.png --size 640x360 --spp 12
 Open the render and check silhouette, seams, scale and materials. The JSON `written` array lists the outputs. Reopen the mesh in its target runtime or use a glTF validator for delivery. GLB uses Y up. Node coordinates are baked, so choose pivots when assembling moving parts. The material's base PBR values travel to glTF. Bob's procedural shading runs in its renderer.
 
 For only the last assigned part, use `bob eval --json --out part.glb scene.pipe`. Use OBJ or STL for geometry-only interchange. For lighting, animation, HDR textures and quick previews see [rendering notes](references/rendering.md).
+
+## Editable Blender scenes
+
+For an editable scene, use the Blender importer in this checkout. It reconstructs procedural materials and reads lighting and world settings from the adjacent source script. From the checkout root, run the command below with absolute paths. Open the resulting file and check the part names, transforms and materials. Blender approximates some Bob shaders.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P tools/blender/bob_import.py -- \
+  /path/to/assembly.pipe --bob "$(command -v bob)" --no-ground --save /path/to/assembly.blend
+```
+
+Choose a fresh destination. The importer refuses an existing file and prints a JSON line with the saved path and mesh names. For an assembly with a floor omit `--no-ground`. To reuse a checked GLB, supply its path in place of the script. Keep the matching script next to it to retain scene hints.

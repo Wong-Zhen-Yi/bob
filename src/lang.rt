@@ -7,7 +7,7 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::ops;
-use crate::text::{st, Fixed};
+use crate::text::{bool_word, is, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
 
@@ -135,7 +135,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             let text = src.span(s, i);
-            let v = match parse_num(text) { Some(x) => x, None => return Err(cat!(Line(line), ": bad number '", text, "'")) };
+            let v = match parse_num(text) { Some(x) => x, None => return Err(cat!(Line(line), ": bad number '", text, '\'')) };
             out.push(Token { t: Tok::Num(v), line });
             continue;
         }
@@ -165,7 +165,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         let two = if i + 1 < b.len() { src.span(i, i + 2) } else { "" };
-        if two == "//" || two == "**" || two == "==" || two == "!=" || two == "<=" || two == ">=" {
+        if two.len() == 2 && sym_op(two, OP_FLOOR_DIV, OP_GE).is_some() {
             out.push(Token { t: Tok::Sym(st(two)), line });
             i += 2;
             continue;
@@ -182,7 +182,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             i += 1;
             continue;
         }
-        return Err(cat!(Line(line), ": unexpected character '", one, "'"));
+        return Err(cat!(Line(line), ": unexpected character '", one, '\''));
     }
     out.push(Token { t: Tok::Nl, line });
     out.push(Token { t: Tok::Eof, line });
@@ -200,7 +200,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             let next_pipe = j < out.len() && out[j].t == Tok::Sym(st("|"));
             let prev_cont = match joined.last() {
                 Some(p) => match &p.t {
-                    Tok::Sym(s) => s == "|" || s == "+" || s == "-" || s == "*" || s == "/" || s == "=",
+                    Tok::Sym(s) => s.len() == 1 && "|+-*/=".contains(s.as_str()),
                     _ => false,
                 },
                 None => true,
@@ -234,7 +234,8 @@ pub enum Expr {
     Comp(Box<Expr>, Vec<String>, Box<Expr>, Option<Box<Expr>>),
     /// A comprehension whose items are lists, joined into one list (nested `for`).
     Flat(Box<Expr>),
-    Bin(String, Box<Expr>, Box<Expr>),
+    /// An OP_ operator on two operands.
+    Bin(u8, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Call(String, Vec<Expr>, Vec<(String, Expr)>),
@@ -254,7 +255,7 @@ impl Clone for Expr {
                 None => None,
             }),
             Expr::Flat(a) => Expr::Flat(bxc(a)),
-            Expr::Bin(op, a, b) => Expr::Bin(st(op), bxc(a), bxc(b)),
+            Expr::Bin(op, a, b) => Expr::Bin(*op, bxc(a), bxc(b)),
             Expr::Neg(a) => Expr::Neg(bxc(a)),
             Expr::Not(a) => Expr::Not(bxc(a)),
             Expr::Call(f, xs, kw) => Expr::Call(st(f), xs.clone(), kw.clone()),
@@ -304,9 +305,17 @@ impl Parser {
         }
         t
     }
+    /// The OP_ operator in lo..=hi that the next token is.
+    #[inline(never)]
+    fn op_at(&self, lo: u8, hi: u8) -> Option<u8> {
+        match self.peek() {
+            Tok::Sym(x) => sym_op(x, lo, hi),
+            _ => None,
+        }
+    }
     fn is_sym(&self, s: &str) -> bool {
         match self.peek() {
-            Tok::Sym(x) => x == s,
+            Tok::Sym(x) => is(x, s),
             _ => false,
         }
     }
@@ -428,7 +437,7 @@ impl Parser {
         while self.is_id("or") {
             self.next();
             let b = self.and_expr()?;
-            a = Expr::Bin(st("or"), bx(a), bx(b));
+            a = Expr::Bin(OP_OR, bx(a), bx(b));
         }
         Ok(a)
     }
@@ -438,7 +447,7 @@ impl Parser {
         while self.is_id("and") {
             self.next();
             let b = self.not_expr()?;
-            a = Expr::Bin(st("and"), bx(a), bx(b));
+            a = Expr::Bin(OP_AND, bx(a), bx(b));
         }
         Ok(a)
     }
@@ -454,12 +463,10 @@ impl Parser {
 
     fn cmp(&mut self) -> Result<Expr, String> {
         let a = self.sum()?;
-        for op in ["==", "!=", "<=", ">=", "<", ">"] {
-            if self.is_sym(op) {
-                self.next();
-                let b = self.sum()?;
-                return Ok(Expr::Bin(st(op), bx(a), bx(b)));
-            }
+        if let Some(op) = self.op_at(OP_EQ, OP_GE) {
+            self.next();
+            let b = self.sum()?;
+            return Ok(Expr::Bin(op, bx(a), bx(b)));
         }
         Ok(a)
     }
@@ -467,11 +474,8 @@ impl Parser {
     fn sum(&mut self) -> Result<Expr, String> {
         let mut a = self.term()?;
         loop {
-            if self.is_sym("+") || self.is_sym("-") {
-                let op = match self.next() {
-                    Tok::Sym(s) => s,
-                    _ => String::new(),
-                };
+            if let Some(op) = self.op_at(OP_ADD, OP_SUB) {
+                self.next();
                 let b = self.term()?;
                 a = Expr::Bin(op, bx(a), bx(b));
             } else {
@@ -484,11 +488,8 @@ impl Parser {
     fn term(&mut self) -> Result<Expr, String> {
         let mut a = self.unary()?;
         loop {
-            if self.is_sym("*") || self.is_sym("/") || self.is_sym("//") || self.is_sym("%") {
-                let op = match self.next() {
-                    Tok::Sym(s) => s,
-                    _ => String::new(),
-                };
+            if let Some(op) = self.op_at(OP_MUL, OP_MOD) {
+                self.next();
                 let b = self.unary()?;
                 a = Expr::Bin(op, bx(a), bx(b));
             } else {
@@ -513,10 +514,10 @@ impl Parser {
 
     fn power(&mut self) -> Result<Expr, String> {
         let a = self.postfix()?;
-        if self.is_sym("**") {
+        if self.op_at(OP_POW, OP_POW).is_some() {
             self.next();
             let b = self.unary()?;
-            return Ok(Expr::Bin(st("**"), bx(a), bx(b)));
+            return Ok(Expr::Bin(OP_POW, bx(a), bx(b)));
         }
         Ok(a)
     }
@@ -575,7 +576,7 @@ impl Parser {
                 }
             }
             Tok::Sym(s) => {
-                if s == "(" {
+                if is(&s, "(") {
                     if self.is_sym(")") {
                         self.next();
                         return Ok(Expr::List(Vec::new()));
@@ -595,7 +596,7 @@ impl Parser {
                     }
                     self.expect(")")?;
                     Ok(Expr::List(items))
-                } else if s == "[" {
+                } else if is(&s, "[") {
                     if self.is_sym("]") {
                         self.next();
                         return Ok(Expr::List(Vec::new()));
@@ -659,7 +660,7 @@ impl Parser {
                     self.expect("]")?;
                     Ok(Expr::List(items))
                 } else {
-                    Err(cat!(Line(line), ": unexpected '", s, "'"))
+                    Err(cat!(Line(line), ": unexpected '", s, '\''))
                 }
             }
             t => Err(cat!(Line(line), ": unexpected ", TokText(&t))),
@@ -712,6 +713,30 @@ pub struct Light {
     pub angle: Real,
     pub blend: Real,
     pub size: Real,
+}
+
+pub const L_POINT: u8 = 0;
+pub const L_SPOT: u8 = 1;
+pub const L_AREA: u8 = 2;
+pub const L_SUN: u8 = 3;
+
+impl Light {
+    /// A sun (directional light) shining along `dir`, its disk `radius` degrees across.
+    #[inline(never)]
+    pub fn sun(dir: V3, color: V3, power: Real, radius: Real) -> Light {
+        Light { kind: st("sun"), pos: V3::zero(), dir, color, power, radius, angle: rl(0.0), blend: rl(0.0), size: rl(0.0) }
+    }
+
+    /// The kind as an L_ constant: "sun" and "directional" are both L_SUN, unknown kinds L_POINT.
+    #[inline(never)]
+    pub fn ty(&self) -> u8 {
+        match self.kind.as_str() {
+            "sun" | "directional" => L_SUN,
+            "area" => L_AREA,
+            "spot" => L_SPOT,
+            _ => L_POINT,
+        }
+    }
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -978,7 +1003,7 @@ impl Args {
     fn vec3(&self, i: usize, name: &str, dflt: V3) -> Result<V3, String> {
         match self.get(i, name) {
             None => Ok(dflt),
-            Some(v) => match to_v3(v) { Some(x) => Ok(x), None => Err(cat!(self.fname, ": argument '", name, "' must be (x, y, z)")) },
+            Some(v) => match to_v3(v) { Some(x) => Ok(x), None => Err(bad_arg(&self.fname, name, "(x, y, z)", "")) },
         }
     }
     #[inline(never)]
@@ -1009,20 +1034,26 @@ impl Args {
     }
     fn mesh(&self, i: usize, name: &str) -> Result<Mesh, String> {
         match self.get(i, name) {
-            Some(v) => match to_mesh(v) { Some(x) => Ok(x), None => Err(cat!(self.fname, ": argument '", name, "' must be a mesh")) },
-            None => Err(cat!(self.fname, ": missing mesh argument '", name, "'")),
+            Some(v) => match to_mesh(v) { Some(x) => Ok(x), None => Err(bad_arg(&self.fname, name, "a mesh", "")) },
+            None => Err(cat!(self.fname, ": missing mesh argument '", name, '\'')),
         }
     }
 }
 
 #[inline(never)]
 fn not_number(fname: &str, name: &str, v: &Value) -> String {
-    cat!(fname, ": argument '", name, "' must be a number, got a ", v.kind())
+    bad_arg(fname, name, "a number, got a ", v.kind())
+}
+
+/// `F: argument 'NAME' must be WHAT`, then `tail`.
+#[inline(never)]
+fn bad_arg(fname: &str, name: &str, what: &str, tail: &str) -> String {
+    cat!(fname, ": argument '", name, "' must be ", what, tail)
 }
 
 #[inline(never)]
 fn missing(fname: &str, name: &str) -> String {
-    cat!(fname, ": missing argument '", name, "'")
+    cat!(fname, ": missing argument '", name, '\'')
 }
 
 #[inline(never)]
@@ -1032,12 +1063,12 @@ fn bad_at(fname: &str) -> String {
 
 #[inline(never)]
 fn is_true(s: &str) -> bool {
-    s == "true" || s == "True"
+    s == bool_word(true) || is(s, "True")
 }
 
 #[inline(never)]
 fn is_false(s: &str) -> bool {
-    s == "false" || s == "False"
+    s == bool_word(false) || is(s, "False")
 }
 
 #[inline(never)]
@@ -1145,6 +1176,57 @@ fn mesh_val(m: Mesh) -> Value {
     Value::Mesh(Box::new(m))
 }
 
+const OP_ADD: u8 = 0;
+const OP_SUB: u8 = 1;
+const OP_MUL: u8 = 2;
+const OP_DIV: u8 = 3;
+const OP_FLOOR_DIV: u8 = 4;
+const OP_MOD: u8 = 5;
+const OP_POW: u8 = 6;
+const OP_EQ: u8 = 7;
+const OP_NE: u8 = 8;
+const OP_LT: u8 = 9;
+const OP_GT: u8 = 10;
+const OP_LE: u8 = 11;
+const OP_GE: u8 = 12;
+const OP_AND: u8 = 13;
+const OP_OR: u8 = 14;
+
+/// How binary operator `op` (an OP_ constant) is written.
+#[inline(never)]
+fn op_name(op: u8) -> &'static str {
+    match op {
+        OP_ADD => "+",
+        OP_SUB => "-",
+        OP_MUL => "*",
+        OP_DIV => "/",
+        OP_FLOOR_DIV => "//",
+        OP_MOD => "%",
+        OP_POW => "**",
+        OP_EQ => "==",
+        OP_NE => "!=",
+        OP_LT => "<",
+        OP_GT => ">",
+        OP_LE => "<=",
+        OP_GE => ">=",
+        OP_AND => "and",
+        _ => "or",
+    }
+}
+
+/// The operator in lo..=hi (OP_ constants) written `s`.
+#[inline(never)]
+fn sym_op(s: &str, lo: u8, hi: u8) -> Option<u8> {
+    let mut k = lo;
+    while k <= hi {
+        if op_name(k) == s {
+            return Some(k);
+        }
+        k = k.plus(1);
+    }
+    None
+}
+
 /// A boxed expression, for the parser.
 #[inline(never)]
 fn bx(e: Expr) -> Box<Expr> {
@@ -1238,7 +1320,7 @@ impl Interp {
                     }
                     return Ok(v);
                 }
-                if n == "pi" {
+                if is(n, "pi") {
                     return Ok(Value::Num(PI));
                 }
                 // The time names: seconds, the frame, the number of frames and frames a second.
@@ -1358,7 +1440,7 @@ impl Interp {
                             k += xs.len() as i64;
                         }
                         if k < 0 || k as usize >= xs.len() {
-                            return Err(cat!("index ", n, " out of range (length ", xs.len(), ")"));
+                            return Err(cat!("index ", n, " out of range (length ", xs.len(), ')'));
                         }
                         Ok(xs[k as usize].clone())
                     }
@@ -1366,14 +1448,14 @@ impl Interp {
                 }
             }
             Expr::Bin(op, a, b) => {
-                if op == "and" {
+                if *op == OP_AND {
                     let av = self.eval(a)?;
                     if !truthy(&av) {
                         return Ok(av);
                     }
                     return self.eval(b);
                 }
-                if op == "or" {
+                if *op == OP_OR {
                     let av = self.eval(a)?;
                     if truthy(&av) {
                         return Ok(av);
@@ -1382,7 +1464,7 @@ impl Interp {
                 }
                 let av = self.eval(a)?;
                 let bv = self.eval(b)?;
-                binop(op, av, bv)
+                binop(*op, av, bv)
             }
             Expr::Call(name, args, kwargs) => {
                 let mut pos = Vec::with_capacity(args.len());
@@ -1450,12 +1532,8 @@ impl Interp {
     }
 
     fn op(&mut self, name: &str, a: Args) -> Result<Value, String> {
-        match name {
-            "move" | "translate" | "rot" | "rotate" | "scale" | "mirror" | "array" | "radial" | "bevel" | "fillet" | "chamfer" | "shell" | "solidify" | "hollow" | "offset" | "subsurf" | "subdivide" | "align" | "align_z0" | "on" | "mat" | "material" | "color" | "shader" => {
-                let m = a.mesh(0, "part")?;
-                return Ok(mesh_val(self.part_op(name, m, &a)?));
-            }
-            _ => {}
+        if let Some(m) = self.part_op(name, &a)? {
+            return Ok(mesh_val(m));
         }
         match name {
             "add" | "union" => {
@@ -1530,7 +1608,7 @@ impl Interp {
                 let mut s = String::new();
                 for v in &a.pos {
                     s.push_str(&show(v));
-                    put!(s, " ");
+                    put!(s, ' ');
                 }
                 self.scene.log.push(s);
                 Ok(Value::None)
@@ -1543,8 +1621,8 @@ impl Interp {
                     pos: a.vec3(99, "at", vf(3.0, -3.0, 5.0))?,
                     dir: a.vec3(99, "dir", vf(-0.3, 0.4, -1.0))?.norm(),
                     color: a.vec3(99, "color", vf(1.0, 1.0, 1.0))?,
-                    power: a.num(99, "power", if kind == "sun" { rl(3.0) } else { rl(800.0) })?,
-                    radius: a.num(99, "radius", if kind == "sun" { rl(0.5) } else { rl(0.1) })?,
+                    power: a.num(99, "power", if is(&kind, "sun") { rl(3.0) } else { rl(800.0) })?,
+                    radius: a.num(99, "radius", if is(&kind, "sun") { rl(0.5) } else { rl(0.1) })?,
                     angle: a.num(99, "angle", rl(45.0))?,
                     blend: a.num(99, "blend", rl(0.15))?,
                     size: a.num(99, "size", rl(1.0))?,
@@ -1562,17 +1640,7 @@ impl Interp {
                 Ok(Value::None)
             }
             "sun" => {
-                let mut l = Light {
-                    kind: st("sun"),
-                    pos: V3::zero(),
-                    dir: a.vec3(0, "dir", vf(-0.4, 0.5, -0.75))?.norm(),
-                    color: a.vec3(99, "color", vf(1.0, 0.96, 0.9))?,
-                    power: a.num(99, "strength", rl(3.0))?,
-                    radius: a.num(99, "angle", rl(0.5))?,
-                    angle: rl(0.0),
-                    blend: rl(0.0),
-                    size: rl(0.0),
-                };
+                let mut l = Light::sun(a.vec3(0, "dir", vf(-0.4, 0.5, -0.75))?.norm(), a.vec3(99, "color", vf(1.0, 0.96, 0.9))?, a.num(99, "strength", rl(3.0))?, a.num(99, "angle", rl(0.5))?);
                 if let Some(Value::Num(p)) = a.kw("power") {
                     l.power = *p;
                 }
@@ -1675,16 +1743,39 @@ impl Interp {
     }
 
     /// The operations that take a part first and give back a changed part.
-    fn part_op(&mut self, name: &str, mut m: Mesh, a: &Args) -> Result<Mesh, String> {
-        match name {
-            "move" | "translate" => {
+    /// An operation on the mesh in the first argument; None if `name` is not one.
+    fn part_op(&mut self, name: &str, a: &Args) -> Result<Option<Mesh>, String> {
+        let k: u8 = match name {
+            "move" | "translate" => 0,
+            "rot" | "rotate" => 1,
+            "scale" => 2,
+            "mirror" => 3,
+            "array" => 4,
+            "radial" => 5,
+            "bevel" | "chamfer" => 6,
+            "fillet" => 7,
+            "shell" => 8,
+            "solidify" | "hollow" => 9,
+            "offset" => 10,
+            "subsurf" | "subdivide" => 11,
+            "align" => 12,
+            "align_z0" => 13,
+            "on" => 14,
+            "mat" | "material" => 15,
+            "color" => 16,
+            "shader" => 17,
+            _ => return Ok(None),
+        };
+        let mut m = a.mesh(0, "part")?;
+        Ok(Some(match k {
+            0 => {
                 let t = match a.get(1, "x") {
                     Some(Value::List(_)) => a.vec3(1, "x", V3::zero())?,
                     _ => v3(a.num(1, "x", rl(0.0))?, a.num(2, "y", rl(0.0))?, a.num(3, "z", rl(0.0))?),
                 };
-                Ok(m.transformed(&Mat::translate(t)))
+                m.transformed(&Mat::translate(t))
             }
-            "rot" | "rotate" => {
+            1 => {
                 let r = match a.get(1, "rx") {
                     Some(Value::List(_)) => a.vec3(1, "rx", V3::zero())?,
                     _ => v3(a.num(1, "rx", rl(0.0))?, a.num(2, "ry", rl(0.0))?, a.num(3, "rz", rl(0.0))?),
@@ -1696,9 +1787,9 @@ impl Interp {
                 } else {
                     m.transform(&Mat::euler_deg(r));
                 }
-                Ok(m)
+                m
             }
-            "scale" => {
+            2 => {
                 let s = match a.get(1, "sx") {
                     Some(Value::List(_)) => a.vec3(1, "sx", vf(1.0, 1.0, 1.0))?,
                     _ => {
@@ -1713,9 +1804,9 @@ impl Interp {
                 if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == rl(0.0) || s.y == rl(0.0) || s.z == rl(0.0) {
                     return Err(st("scale: factors must be finite and non-zero"));
                 }
-                Ok(m.transformed(&Mat::scale(s)))
+                m.transformed(&Mat::scale(s))
             }
-            "mirror" => {
+            3 => {
                 let ax = axis_index(&a.word(1, "axis", "x"));
                 let s = if ax == 0 {
                     vf(-1.0, 1.0, 1.0)
@@ -1725,75 +1816,75 @@ impl Interp {
                     vf(1.0, 1.0, -1.0)
                 };
                 let mm = m.transformed(&Mat::scale(s));
-                Ok(union_all(vec![m, mm]))
+                union_all(vec![m, mm])
             }
-            "array" => {
+            4 => {
                 let n = copies_of(a, rl(2.0))?;
                 let step = a.vec3(2, "step", vf(1.0, 0.0, 0.0))?;
-                Ok(ops::array(&m, n, step))
+                ops::array(&m, n, step)
             }
-            "radial" => {
+            5 => {
                 let n = copies_of(a, rl(6.0))?;
                 let r = a.num(2, "r", rl(0.0))?;
                 let ax = axis_index(&a.word(3, "axis", "z"));
-                Ok(ops::radial(&m, n, r, ax))
+                ops::radial(&m, n, r, ax)
             }
-            "bevel" | "fillet" | "chamfer" => {
+            6 | 7 => {
                 let sel = a.word(1, "edges", "all");
                 let w = a.num(2, "w", rl(0.1))?;
-                let segs = count_of(a, 3, "segs", if name == "fillet" { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
-                Ok(ops::bevel(&m, &sel, w, segs))
+                let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
+                ops::bevel(&m, &sel, w, segs)
             }
-            "shell" | "solidify" | "hollow" => {
+            8 | 9 => {
                 let t = a.num(1, "t", rl(0.1))?;
-                let open = a.boolean(2, "open_top", name == "shell");
+                let open = a.boolean(2, "open_top", k == 8);
                 let r = ops::shell(&m, t, open);
                 // A wall thicker than the solid has room for folds the inner
                 // surface through itself and opens the result. Like a bevel
                 // cut that would open a closed solid, it is left out.
                 if report(&m).watertight && !report(&r).watertight {
                     self.scene.log.push(cat!(name, ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
-                    return Ok(m);
+                    return Ok(Some(m));
                 }
-                Ok(r)
+                r
             }
-            "offset" => {
+            10 => {
                 let t = a.num(1, "t", rl(0.1))?;
-                Ok(ops::offset_inward(&m, -t))
+                ops::offset_inward(&m, -t)
             }
-            "subsurf" | "subdivide" => {
+            11 => {
                 let l = count_of(a, 1, "levels", rl(1.0), 0.0, 4.0)?;
-                Ok(ops::subsurf(&m, l))
+                ops::subsurf(&m, l)
             }
-            "align" => {
+            12 => {
                 let ax = axis_index(&a.word(1, "axis", "z"));
                 let mode = a.word(2, "mode", "center");
                 let val = a.num(3, "val", rl(0.0))?;
-                Ok(ops::align(&m, ax, &mode, val))
+                ops::align(&m, ax, &mode, val)
             }
-            "align_z0" => {
+            13 => {
                 let z = a.num(1, "z", rl(0.0))?;
-                Ok(ops::align(&m, 2, "min", z))
+                ops::align(&m, 2, "min", z)
             }
-            "on" => {
+            14 => {
                 let base = a.mesh(1, "base")?;
                 let (_, hi) = base.bbox();
-                Ok(ops::align(&m, 2, "min", hi.z))
+                ops::align(&m, 2, "min", hi.z)
             }
-            "mat" | "material" => {
+            15 => {
                 apply_material(&mut m.mat, &a, 1, &mut self.scene.tex)?;
-                Ok(m)
+                m
             }
-            "color" => {
+            16 => {
                 let c = match a.get(1, "r") {
                     Some(Value::List(_)) => a.vec3(1, "r", m.mat.color)?,
                     _ => v3(a.num(1, "r", rl(0.8))?, a.num(2, "g", rl(0.8))?, a.num(3, "b", rl(0.8))?),
                 };
                 m.mat.color = c;
-                Ok(m)
+                m
             }
-            "shader" => {
-                m.mat.shader = a.word(1, "kind", "");
+            17 => {
+                m.mat.set_shader(&a.word(1, "kind", ""));
                 if let Some(v) = a.kw("color2") {
                     m.mat.color2 = to_v3(v).unwrap_or(m.mat.color2);
                 }
@@ -1803,10 +1894,10 @@ impl Interp {
                 if let Some(Value::Num(s)) = a.kw("bump") {
                     m.mat.bump = *s;
                 }
-                Ok(m)
+                m
             }
-            _ => Ok(m),
-        }
+            _ => m,
+        }))
     }
 
     /// The tool of add/cut/intersect, placed at every point of at=.
@@ -1836,7 +1927,7 @@ pub fn show(v: &Value) -> String {
         Value::Str(s) => st(s),
         Value::Sym(s) => st(s),
         Value::None => st("none"),
-        Value::Mesh(m) => cat!("<mesh V=", m.verts.len(), " F=", m.faces.len(), ">"),
+        Value::Mesh(m) => cat!("<mesh V=", m.verts.len(), " F=", m.faces.len(), '>'),
         Value::List(xs) => {
             let mut s = st("[");
             let mut first = true;
@@ -1847,7 +1938,7 @@ pub fn show(v: &Value) -> String {
                 first = false;
                 s.push_str(&show(x));
             }
-            put!(s, "]");
+            put!(s, ']');
             s
         }
     }
@@ -1861,15 +1952,16 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         preset_emit = m.emissive.max_comp() > rl(0.0);
     }
     let sh = a.word(99, "shader", "");
-    if sh == "alpine" || sh == "windows" {
+    let shk = shader_kind(&sh);
+    if shk == SH_ALPINE || shk == SH_WINDOWS {
         preset(m, &sh);
     }
     if let Some(c) = a.kw("color") {
         let c3 = match to_v3(c) { Some(x) => x, None => return Err(st("mat: color must be (r,g,b)")) };
         // A patterned preset recoloured keeps its contrast: the second colour follows the first
         // (dark walnut grain stays darker than the wood, not the preset's light brown).
-        let k = m.shader.as_str();
-        if (k == "wood" || k == "noise" || k == "marble") && a.kw("color2").is_none() {
+        let k = m.sk;
+        if (k == SH_WOOD || k == SH_NOISE || k == SH_MARBLE) && a.kw("color2").is_none() {
             let o = m.color;
             m.color2 = v3(m.color2.x * c3.x / fmax(o.x, rl(1e-3)), m.color2.y * c3.y / fmax(o.y, rl(1e-3)), m.color2.z * c3.z / fmax(o.z, rl(1e-3)));
         }
@@ -1903,11 +1995,11 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         }
     }
     if let Some(s) = a.kw("shader") {
-        m.shader = match s {
-            Value::Str(x) => st(x),
-            Value::Sym(x) => st(x),
-            _ => String::new(),
-        };
+        m.set_shader(match s {
+            Value::Str(x) => x.as_str(),
+            Value::Sym(x) => x.as_str(),
+            _ => "",
+        });
     }
     m.color2 = a.vec3(99, "color2", m.color2)?;
     m.shader_scale = a.num(99, "scale", m.shader_scale)?;
@@ -1918,10 +2010,16 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     m.aniso = a.num(99, "aniso", m.aniso)?;
     m.snow = a.num(99, "plank", m.snow)?;
     m.edge = a.vec3(99, "edge", m.edge)?;
+    m.sss = a.num(99, "subsurface", m.sss)?;
+    m.sss_radius = match a.kw("sss_radius") {
+        Some(Value::Num(r)) => V3::splat(*r),
+        _ => a.vec3(99, "sss_radius", m.sss_radius)?,
+    };
+    m.sss_color = a.vec3(99, "sss_color", m.sss_color)?;
     // A photo replaces the procedural pattern, untinted unless color= is given.
     let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2])];
     if ti != m.ti {
-        m.shader = String::new();
+        m.set_shader("");
         if a.kw("color").is_none() {
             m.color = V3::splat(rl(1.0));
         }
@@ -1992,20 +2090,25 @@ fn preset(m: &mut Material, name: &str) {
         m.roughness = rl(0.15);
         m.clearcoat = rl(0.8);
         m.color = vf(0.92, 0.91, 0.88);
+        // Porcelain lets light a millimetre or two in: soft, slightly warm thin edges.
+        m.sss = rl(1.0);
+        m.sss_radius = vf(0.002, 0.0013, 0.0009);
     } else if n.contains("wood") || n.contains("oak") || n.contains("walnut") {
-        m.shader = st("wood");
+        m.set_shader_kind(SH_WOOD);
         m.roughness = rl(0.55);
         m.color = if n.contains("walnut") { vf(0.33, 0.2, 0.12) } else { vf(0.62, 0.43, 0.25) };
         m.color2 = m.color.mul(rl(0.6));
         m.shader_scale = rl(6.0);
     } else if n.contains("marble") {
-        m.shader = st("marble");
+        m.set_shader_kind(SH_MARBLE);
         m.roughness = rl(0.12);
         m.clearcoat = rl(0.6);
         m.color = vf(0.93, 0.92, 0.9);
         m.color2 = vf(0.35, 0.36, 0.4);
+        m.sss = rl(1.0);
+        m.sss_radius = vf(0.005, 0.0045, 0.004);
     } else if n.contains("concrete") || n.contains("stone") {
-        m.shader = st("noise");
+        m.set_shader_kind(SH_NOISE);
         m.roughness = rl(0.85);
         m.color = vf(0.55, 0.54, 0.52);
         m.color2 = vf(0.42, 0.41, 0.4);
@@ -2014,14 +2117,14 @@ fn preset(m: &mut Material, name: &str) {
         m.roughness = rl(0.95);
         m.sheen = rl(1.0);
     } else if n.contains("alpine") {
-        m.shader = st("alpine");
+        m.set_shader_kind(SH_ALPINE);
         m.roughness = rl(0.9);
         m.color = vf(0.14, 0.19, 0.07);
         m.color2 = vf(0.34, 0.31, 0.28);
         m.shader_scale = rl(0.5);
         m.bump = rl(0.4);
     } else if n.contains("windows") {
-        m.shader = st("windows");
+        m.set_shader_kind(SH_WINDOWS);
         m.roughness = rl(0.8);
         m.color = vf(0.42, 0.41, 0.4);
         m.color2 = vf(0.1, 0.13, 0.17);
@@ -2100,69 +2203,69 @@ pub fn point_tri_dist(p: V3, a: V3, b: V3, c: V3) -> Real {
     p.sub(a.add(ab.mul(v)).add(ac.mul(w))).len()
 }
 
-fn binop(op: &str, a: Value, b: Value) -> Result<Value, String> {
+fn binop(op: u8, a: Value, b: Value) -> Result<Value, String> {
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => {
             let r = match op {
-                "+" => x + y,
-                "-" => x - y,
-                "*" => x * y,
-                "/" => {
+                OP_ADD => x + y,
+                OP_SUB => x - y,
+                OP_MUL => x * y,
+                OP_DIV => {
                     if y == rl(0.0) {
                         return Err(st("division by zero"));
                     }
                     x / y
                 }
-                "//" => {
+                OP_FLOOR_DIV => {
                     if y == rl(0.0) {
                         return Err(st("division by zero"));
                     }
                     (x / y).floor()
                 }
-                "%" => {
+                OP_MOD => {
                     if y == rl(0.0) {
                         return Err(st("modulo by zero"));
                     }
                     x - y * (x / y).floor()
                 }
-                "**" => x.powf(y),
-                "==" => bool_num(x == y),
-                "!=" => bool_num(x != y),
-                "<" => bool_num(x < y),
-                ">" => bool_num(x > y),
-                "<=" => bool_num(x <= y),
-                ">=" => bool_num(x >= y),
-                _ => return Err(cat!("unknown operator ", op)),
+                OP_POW => x.powf(y),
+                OP_EQ => bool_num(x == y),
+                OP_NE => bool_num(x != y),
+                OP_LT => bool_num(x < y),
+                OP_GT => bool_num(x > y),
+                OP_LE => bool_num(x <= y),
+                OP_GE => bool_num(x >= y),
+                _ => return Err(cat!("unknown operator ", op_name(op))),
             };
             Ok(Value::Num(r))
         }
-        (Value::Str(x), y) if op == "+" => Ok(Value::Str(cat!(x, show(&y)))),
-        (x, Value::Str(y)) if op == "+" => Ok(Value::Str(cat!(show(&x), y))),
-        (Value::Str(x), Value::Str(y)) if op == "==" => Ok(Value::Num(bool_num(x == y))),
-        (Value::Sym(x), Value::Sym(y)) if op == "==" => Ok(Value::Num(bool_num(x == y))),
-        (Value::List(mut x), Value::List(y)) if op == "+" => {
+        (Value::Str(x), y) if op == OP_ADD => Ok(Value::Str(cat!(x, show(&y)))),
+        (x, Value::Str(y)) if op == OP_ADD => Ok(Value::Str(cat!(show(&x), y))),
+        (Value::Str(x), Value::Str(y)) if op == OP_EQ => Ok(Value::Num(bool_num(x == y))),
+        (Value::Sym(x), Value::Sym(y)) if op == OP_EQ => Ok(Value::Num(bool_num(x == y))),
+        (Value::List(mut x), Value::List(y)) if op == OP_ADD => {
             for v in y {
                 x.push(v);
             }
             Ok(Value::List(x))
         }
-        (Value::List(x), Value::Num(s)) if op == "*" || op == "/" => {
+        (Value::List(x), Value::Num(s)) if op == OP_MUL || op == OP_DIV => {
             let mut out = Vec::new();
             for v in x {
                 match v {
-                    Value::Num(n) => out.push(Value::Num(if op == "*" { n * s } else { n / s })),
+                    Value::Num(n) => out.push(Value::Num(if op == OP_MUL { n * s } else { n / s })),
                     _ => return Err(st("vector arithmetic needs numbers")),
                 }
             }
             Ok(Value::List(out))
         }
         (Value::Mesh(x), Value::Mesh(y)) => match op {
-            "+" => Ok(mesh_val(boolean(&x, &y, Op::Union))),
-            "-" => Ok(mesh_val(boolean(&x, &y, Op::Subtract))),
-            "*" => Ok(mesh_val(boolean(&x, &y, Op::Intersect))),
-            _ => Err(cat!("cannot apply ", op, " to meshes")),
+            OP_ADD => Ok(mesh_val(boolean(&x, &y, Op::Union))),
+            OP_SUB => Ok(mesh_val(boolean(&x, &y, Op::Subtract))),
+            OP_MUL => Ok(mesh_val(boolean(&x, &y, Op::Intersect))),
+            _ => Err(cat!("cannot apply ", op_name(op), " to meshes")),
         },
-        (a, b) => Err(cat!("cannot apply '", op, "' to a ", a.kind(), " and a ", b.kind())),
+        (a, b) => Err(cat!("cannot apply '", op_name(op), "' to a ", a.kind(), " and a ", b.kind())),
     }
 }
 
@@ -2242,7 +2345,7 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
             }
             let mut best = xs[0];
             for x in xs {
-                if (name == "min" && x < best) || (name == "max" && x > best) {
+                if (is(name, "min") && x < best) || (is(name, "max") && x > best) {
                     best = x;
                 }
             }
@@ -2504,9 +2607,10 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
 }
 
 fn orient_axis(m: &mut Mesh, axis: &str) {
-    if axis == "x" || axis == "X" {
+    let ax = axis_index(axis);
+    if ax == 0 {
         m.transform(&Mat::rot_y(PI * 0.5));
-    } else if axis == "y" || axis == "Y" {
+    } else if ax == 1 {
         m.transform(&Mat::rot_x(-PI * 0.5));
     }
 }
@@ -2553,6 +2657,7 @@ Materials (Principled BSDF): mat(name, color=(r,g,b[,a]), metallic=, roughness=,
  round=m: hard edges shade as if rounded over m metres (no geometry change); render(round=) sets it for every material
  wear=0..1: smudges and wiped patches (gloss and tone vary over ~4 cm), fine grain that dulls reflections; fades with distance
  dirt=0..1: grime darkens and dulls crevices and inside corners (one short occlusion ray per hit)
+ subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light enters and scatters inside (random walk; porcelain, marble, wax, skin); ceramic and marble presets use it
  aniso=0..1: brushed metal (grooves up vertical faces, along y on flat ones); edge=(r,g,b): metal colour at grazing angles; plank=m: wood shader as floor boards m wide
  mat("windows", scale=bays/m, lit=0.5): floors of curtain glass (color2) over slabs (color); runs of offices lit together (emissive=, emission=), a smooth glow far away
  lit=1 with any other shader: only the pattern's light parts emit

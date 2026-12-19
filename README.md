@@ -31,6 +31,15 @@ PIPE
 
 `bob codex` exports every named part. Prefix intermediates with `_` to keep them private. The command writes a single JSON record with `ok`, part statistics and output paths. Argument, script and file errors return a nonzero status and an `error` field. Add `--solid` to check for one watertight shell with finite positive volume per named part before mesh export and on each rendered frame. Check contact and clearance between parts separately. Multi-frame renders may leave earlier frames if a later frame fails.
 
+### Save editable scenes
+
+With Blender installed, the [importer](tools/blender/README.md) can write a new scene from a script or an exported GLB. It preserves named parts and rebuilds editable shader nodes. Run this from the checkout with a new destination path.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P tools/blender/bob_import.py -- \
+  /path/to/assembly.pipe --bob "$(command -v bob)" --no-ground --save /path/to/assembly.blend
+```
+
 ### Build and test without installing
 
 ```sh
@@ -48,7 +57,7 @@ An agent writes a short script. Bob builds solid parts from it, checks that each
 solid, exports GLB, STL or OBJ for other tools, and renders a physically based picture or animation
 of the scene.
 
-- **Small:** a single static binary of 1,033,952 bytes.
+- **Small:** a single static binary of 1,019,456 bytes.
 - **Fast:** up to 497x faster than Blender (220x on average) and up to 2.9x faster than Sculta (2.0x on average) on 31 benchmark parts ([numbers](#benchmarks)).
 - **Photoreal:** a path tracer with HDRI and physical skies, real metals, glass, photo textures, depth of field and lens effects.
 - **Made for agents:** the whole language fits on one screen (`bob spec`), and every part comes back with checks an agent can read.
@@ -133,7 +142,11 @@ bob eval --scene --out scene.glb scene.pipe
 ```
 
 Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so other tools get
-their base colour, with the shader's settings stored in the material's `extras`.
+their base colour, with the shader's settings stored in the material's `extras`. For Blender,
+the add-on `tools/blender/bob_import.py` rebuilds those shaders as editable node materials and
+sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
+Install, then use File > Import > Bob scene, on a `--scene` GLB or straight on a `.pipe`
+([details](tools/blender/README.md)).
 
 ## Benchmarks
 
@@ -147,7 +160,7 @@ it is not the same job. Every engine starts, builds the part and saves a GLB.
 | Modeling step only | 1.07 ms | 2.51 ms (2.3x slower) | 29.0 ms (27x slower) |
 | Peak memory | 1.98 MB | 5.86 MB (3.0x more) | 220 MB (111x more) |
 | Cold start | 0.97 ms | 1.52 ms | 425 ms |
-| Program size | 1.03 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Program size | 1.02 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (o200k tokens) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 

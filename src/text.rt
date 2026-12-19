@@ -83,10 +83,20 @@ impl Piece for i32 {
     }
 }
 
+/// `true` or `false`: the one copy of each word, for writing and for reading.
+#[inline(never)]
+pub fn bool_word(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
 impl Piece for bool {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
-        out.push_str(if self { "true" } else { "false" });
+        out.push_str(bool_word(self));
     }
 }
 
@@ -113,6 +123,13 @@ impl Piece for Fixed {
     fn put_to(self, out: &mut String) {
         let _ = std::fmt::Write::write_fmt(out, format_args!("{:.*}", self.1, self.0.0));
     }
+}
+
+/// `a == b`, out of line: a literal `b` is passed in registers, not through a static copy of
+/// its pointer and length (with a relocation) as an inlined comparison may make.
+#[inline(never)]
+pub fn is(a: &str, b: &str) -> bool {
+    a == b
 }
 
 /// `String::from(s)`, made in one shared place rather than with an allocation inlined at each call.

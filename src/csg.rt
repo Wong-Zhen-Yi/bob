@@ -486,7 +486,7 @@ impl Grid {
         }
         let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
         let cell = v3(ext.x / n.f64(), ext.y / n.f64(), ext.z / n.f64());
-        let mut g = Grid { lo, cell, n, cells: vec![Vec::new(); n.times(n).times(n)], boxes };
+        let mut g = Grid { lo, cell, n, cells: lists(n.times(n).times(n)), boxes };
         let mut i = 0;
         while i < g.boxes.len() {
             let (a, b) = g.boxes[i];
@@ -605,8 +605,8 @@ pub fn tri_list(m: &Mesh) -> Vec<(V3, V3, V3)> {
 /// Returns (all polys, candidate flags, inside flags).
 fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris: &Vec<(V3, V3, V3)>, pad: Real) -> (Vec<bool>, Vec<bool>) {
     let n = polys.len();
-    let mut cand = vec![false; n];
-    let mut face_cand = vec![false; m.faces.len()];
+    let mut cand = flags(n, false);
+    let mut face_cand = flags(m.faces.len(), false);
     let mut i = 0;
     while i < n {
         let (lo, hi) = poly_box(&polys[i].0);
@@ -634,7 +634,7 @@ fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris:
         fi += 1;
     }
     let mut comp_state: Vec<u8> = vec![0; nv]; // 0 unknown, 1 inside, 2 outside
-    let mut ins = vec![false; n];
+    let mut ins = flags(n, false);
     let mut i = 0;
     while i < n {
         if !(*cand.at(i)) {
@@ -883,7 +883,7 @@ fn merge_fragments(ps: Vec<Poly>, originals: &Vec<(Poly, usize)>, general: bool)
             (*count.at_mut(p.id as usize)) = (*count.at_mut(p.id as usize)).plus(1);
         }
     }
-    let mut done = vec![false; n];
+    let mut done = flags(n, false);
     let mut groups: Vec<Vec<Poly>> = vec![Vec::new(); n];
     let mut out = Vec::with_capacity(ps.len());
     for p in ps {
@@ -973,7 +973,7 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
         }
         keyed = s;
     }
-    let mut alive = vec![true; edges.len()];
+    let mut alive = flags(edges.len(), true);
     let mut i = 0;
     while i < keyed.len() {
         let mut j = i;
@@ -1012,7 +1012,7 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
         }
         (*next.at_mut(*a as usize)) = *b;
     }
-    let mut used = vec![false; nv];
+    let mut used = flags(nv, false);
     let mut loops: Vec<Vec<V3>> = Vec::new();
     let mut total = 0usize;
     for (a, _) in &rest {
@@ -1069,7 +1069,7 @@ fn merge_group(g: &Vec<Poly>, general: bool) -> Option<Vec<Vec<V3>>> {
 fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize>> {
     let mut polys = tris;
     let np = polys.len();
-    let mut alive = vec![true; np];
+    let mut alive = flags(np, true);
     let mut owner: Vec<usize> = iota(np);
     // Edges shared by exactly two triangles, in edge-key order.
     let mut ks: Vec<u64> = Vec::with_capacity(np.times(3));
@@ -1663,7 +1663,7 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
             i += 1;
         }
     }
-    let mut copy: Vec<u32> = vec![0; need.len()];
+    let mut copy: Vec<usize> = vec![0; need.len()];
     let mut j = 0;
     while j < need.len() {
         let ci = (*need.at(j));
@@ -1672,9 +1672,9 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
             let p = (*m.verts.at((*cv.at(ci)) as usize));
             m.add_vert(p)
         } else {
-            (*copy.at(l))
+            (*copy.at(l)).u32()
         };
-        (*copy.at_mut(j)) = nv;
+        (*copy.at_mut(j)) = nv as usize;
         let (fi, i) = (*corners.at(ci));
         (*(*m.faces.at_mut(fi)).at_mut(i)) = nv;
         j += 1;
@@ -1817,6 +1817,23 @@ pub fn cleanup(m: &mut Mesh) {
 }
 
 /// Inserts every vertex that lies on the interior of a face edge into that edge.
+/// Appends to `cand` the vertices of `list` other than `ia` and `ib` inside the box lo..hi.
+/// Out of line so the box stays in registers through the loop.
+#[inline(never)]
+fn near_box(list: &Vec<u32>, verts: &Vec<V3>, ia: u32, ib: u32, lo: V3, hi: V3, cand: &mut Vec<u32>) {
+    for vi in list {
+        let vi = *vi;
+        if vi == ia || vi == ib {
+            continue;
+        }
+        let p = (*verts.at(vi as usize));
+        if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z {
+            continue;
+        }
+        cand.push(vi);
+    }
+}
+
 pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
     let n = m.verts.len();
     if n == 0 {
@@ -1906,17 +1923,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
                             let mut z = z0;
                             while z <= z1 {
                                 if let Some(list) = grid.get((x, y, z)) {
-                                    for vi in list {
-                                        let vi = *vi;
-                                        if vi == ia || vi == ib {
-                                            continue;
-                                        }
-                                        let p = (*verts.at(vi as usize));
-                                        if p.x < flo.x || p.x > fhi.x || p.y < flo.y || p.y > fhi.y || p.z < flo.z || p.z > fhi.z {
-                                            continue;
-                                        }
-                                        cand.push(vi);
-                                    }
+                                    near_box(list, verts, ia, ib, flo, fhi, &mut cand);
                                 }
                                 z = z.plus(1);
                             }
@@ -2036,7 +2043,7 @@ struct RayGrid {
     n: usize,
     /// Triangles of cell c: idx[start[c]..start[c + 1]].
     start: Vec<usize>,
-    idx: Vec<u32>,
+    idx: Vec<usize>,
     off: (Real, Real),
 }
 
@@ -2054,7 +2061,7 @@ impl RayGrid {
         // Two passes: count each cell's triangles, then place them.
         let nn = n.times(n);
         let mut start: Vec<usize> = vec![0; nn.plus(1)];
-        let mut idx: Vec<u32> = Vec::new();
+        let mut idx: Vec<usize> = Vec::new();
         let mut pass = 0;
         while pass < 2 {
             let mut i = 0;
@@ -2077,7 +2084,7 @@ impl RayGrid {
                             (*start.at_mut(c.plus(1))) = (*start.at(c.plus(1))).plus(1);
                         } else {
                             let at = (*start.at(c));
-                            (*idx.at_mut(at)) = i.u32();
+                            (*idx.at_mut(at)) = i;
                             (*start.at_mut(c)) = at.plus(1);
                         }
                         y = y.plus(1);
@@ -2120,7 +2127,7 @@ impl RayGrid {
         while k < end {
             let ti = (*self.idx.at(k));
             k = k.plus(1);
-            let (a, b, c) = (*self.tris.at(ti as usize));
+            let (a, b, c) = (*self.tris.at(ti));
             // 2D point in triangle in (y, z).
             let d1 = (p.y - b.y) * (a.z - b.z) - (a.y - b.y) * (p.z - b.z);
             let d2 = (p.y - c.y) * (b.z - c.z) - (b.y - c.y) * (p.z - c.z);
@@ -2778,13 +2785,13 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
         }
     }
     let nv = pts.len();
-    let mut next = vec![u32::MAX; nv];
-    let mut indeg = vec![0u32; nv];
+    let mut next = vec![usize::MAX; nv];
+    let mut indeg = vec![0usize; nv];
     for (a, b) in &de {
-        if (*next.at(*a as usize)) != u32::MAX {
+        if (*next.at(*a as usize)) != usize::MAX {
             return None;
         }
-        (*next.at_mut(*a as usize)) = *b;
+        (*next.at_mut(*a as usize)) = *b as usize;
         (*indeg.at_mut(*b as usize)) = (*indeg.at_mut(*b as usize)).plus(1);
     }
     for (a, _) in &de {
@@ -2792,22 +2799,22 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
             return None;
         }
     }
-    let mut used = vec![false; nv];
+    let mut used = flags(nv, false);
     let mut loops: Vec<Vec<V3>> = Vec::new();
     for (a, _) in &de {
         if (*used.at(*a as usize)) {
             continue;
         }
-        let start = *a;
+        let start = *a as usize;
         let mut l: Vec<V3> = Vec::new();
         let mut cur = start;
         loop {
-            if cur == u32::MAX || (*used.at(cur as usize)) {
+            if cur == usize::MAX || (*used.at(cur)) {
                 return None;
             }
-            (*used.at_mut(cur as usize)) = true;
-            l.push((*pts.at(cur as usize)));
-            cur = (*next.at(cur as usize));
+            (*used.at_mut(cur)) = true;
+            l.push((*pts.at(cur)));
+            cur = (*next.at(cur));
             if cur == start {
                 break;
             }
