@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bob 3D"
+  short_description: "Model, validate and render 3D parts with Bob"
+  default_prompt: "Use $bob to build a named 3D assembly, check its geometry and export a GLB with a preview."

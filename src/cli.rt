@@ -18,6 +18,7 @@ struct Opts {
     outs: Vec<String>,
     renders: Vec<String>,
     scene: bool,
+    solid: bool,
     spp: usize,
     size: (usize, usize),
     script: String,
@@ -73,13 +74,14 @@ fn complain(e: &str) {
 fn usage() -> String {
     st(
         "bob - headless 3D modeling + lighting/rendering engine for AI agents\n\
-         usage:\n  bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
+         usage:\n  bob codex [--solid] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [SCRIPT|-]   (JSON, whole scene)\n  \
+         bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
          bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version",
     )
 }
 
-fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
-    let mut o = Opts { json: false, outs: Vec::new(), renders: Vec::new(), scene: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
+fn parse_opts(args: &Vec<String>, start: usize, codex: bool) -> Result<Opts, String> {
+    let mut o = Opts { json: codex, outs: Vec::new(), renders: Vec::new(), scene: codex, solid: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
     let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
@@ -92,6 +94,8 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
         };
         match a {
             "--json" => o.json = true,
+            "--solid" => o.solid = true,
+            "--quiet" | "-q" if codex => return Err(st("bob codex always returns JSON")),
             "--quiet" | "-q" => o.quiet = true,
             "--scene" => o.scene = true,
             "--strict" | "--no-strict" => {}
@@ -183,6 +187,10 @@ impl<'a> Piece for Jq<'a> {
                 '\\' => out.push_str("\\\\"),
                 '\n' => out.push_str("\\n"),
                 '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                _ if (c as u32) < 32 => {
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
+                }
                 _ => out.push(c),
             }
         }
@@ -217,6 +225,21 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize)
     *it = Interp::new();
     it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
     it.run(src)?;
+    if o.solid {
+        // Check the named parts before writing meshes or rendering this frame.
+        // Helpers prefixed with _ never enter scene.parts.
+        if it.scene.parts.is_empty() {
+            return Err(st("expected a named solid, found no parts"));
+        }
+        for (name, mesh) in &it.scene.parts {
+            let r = report(mesh);
+            if !r.watertight || r.shells != 1 || !r.volume.is_finite() || r.volume <= rl(0.0) {
+                return Err(cat!(name, " needs one closed solid: components=", r.shells,
+                    ", boundary_edges=", r.boundary_edges, ", non_manifold_edges=", r.nonmanifold_edges,
+                    ", volume=", r.volume));
+            }
+        }
+    }
     let r = &mut it.scene.render;
     if o.spp > 0 {
         r.spp = o.spp;
@@ -617,12 +640,27 @@ fn real_main() -> Result<(), String> {
         return Ok(());
     }
     match args[1].as_str() {
+        "codex" => {
+            // Script errors already carry a JSON diagnostic from cmd_eval.
+            // Give argument and file errors the same one-record contract.
+            let result = match parse_opts(&args, 2, true) {
+                Ok(o) => cmd_eval(&o),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                if !e.is_empty() {
+                    say(&cat!("{\"ok\":false,\"error\":", Jq(&e), "}\n"));
+                }
+                return Err(String::new());
+            }
+            Ok(())
+        }
         "eval" => {
-            let o = parse_opts(&args, 2)?;
+            let o = parse_opts(&args, 2, false)?;
             cmd_eval(&o)
         }
         "render" => {
-            let o = parse_opts(&args, 2)?;
+            let o = parse_opts(&args, 2, false)?;
             if o.renders.is_empty() {
                 return Err(st("render needs --out FILE.png"));
             }

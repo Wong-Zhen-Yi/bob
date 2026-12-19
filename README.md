@@ -1,6 +1,46 @@
-# Bob
+# Bob for Codex
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.03 MB file, no dependencies.
+Build procedural 3D parts with a local command, inspect their geometry as JSON and export a named assembly for Blender or Three.js. This fork of [Bndrwe/bob](https://github.com/Bndrwe/bob) adds [a Codex skill](skills/bob/SKILL.md), the `bob codex` command and an offline Cargo build.
+
+## Get started
+
+With Git, Bash and a current stable Rust toolchain on x86-64 Linux, run these commands.
+
+```sh
+git clone https://github.com/Wong-Zhen-Yi/bob.git
+cd bob
+./tools/install-codex.sh
+bob spec
+```
+
+The installer links the local build into `~/.local/bin` and the skill into `${CODEX_HOME:-~/.codex}/skills` and `~/.agents/skills`. It leaves existing installations alone. Keep the checkout in place and put `~/.local/bin` on your PATH. You can set `BOB_BIN_DIR` for a different location.
+
+Start a fresh Codex session and try **$bob** with a request like this.
+
+> Use $bob to make a 12 cm brushed steel mounting plate with a removable brass pin. Check both solids and export a GLB and a preview.
+
+You can also run the command directly.
+
+```sh
+bob codex --solid --out assembly.glb --render review.png --size 640x360 --spp 12 - <<'PIPE'
+_blank = box(0.12, 0.08, 0.012) | bevel(vertical, 0.008, segs=5)
+plate = _blank | cut(cyl(0.012, 0.02, segs=40)) | mat("brushed_steel")
+pin = cyl(0.011, 0.04, segs=40) | mat("brass")
+PIPE
+```
+
+`bob codex` exports every named part. Prefix intermediates with `_` to keep them private. The command writes a single JSON record with `ok`, part statistics and output paths. Argument, script and file errors return a nonzero status and an `error` field. Add `--solid` to check for one watertight shell with finite positive volume per named part before mesh export and on each rendered frame. Check contact and clearance between parts separately. Multi-frame renders may leave earlier frames if a later frame fails.
+
+### Build and test without installing
+
+```sh
+cargo build --release --locked --offline
+python3 -m unittest discover -s bench -p 'test_*.py'
+```
+
+Cargo compiles the same modeling, rendering and export sources through [a small adapter](tools/cargo/build.rs) with no downloaded crates. It enables overflow checks and omits Rattle's proofs. The [Bazel targets](#building) remain available for Rattle builds. The performance and file size figures below describe the upstream Rattle build.
+
+## Upstream engine
 
 If you want to support future work on Bob, you can [buy me a coffee](https://buymeacoffee.com/bndrw88).
 
@@ -15,31 +55,9 @@ of the scene.
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
-## Quick start
+### Single-part example
 
-Paste this to your coding agent (Claude Code, Codex, Cursor, or any agent with a shell):
-
-```
-Install Bob from github.com/bndrwe/bob: download bob-linux-x86_64 from the latest release into
-~/.local/bin/bob and make it executable, then save skills/bob/SKILL.md from the repo as a skill
-(for Claude Code: ~/.claude/skills/bob/SKILL.md). Run `bob spec` to learn the language.
-```
-
-Or install it yourself:
-
-```sh
-mkdir -p ~/.local/bin ~/.claude/skills/bob
-curl -L -o ~/.local/bin/bob https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64
-chmod +x ~/.local/bin/bob
-curl -L -o ~/.claude/skills/bob/SKILL.md https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md
-bob version
-```
-
-The binary is for 64-bit Linux. On macOS or Windows, run it in WSL or a container, or
-[build it](#building). For agents other than Claude Code, put `SKILL.md` wherever the agent reads
-its instructions.
-
-Then write a script, `plate.pipe`:
+Save this example as `plate.pipe`.
 
 ```
 plate = box(4.0, 2.0, 0.4)
@@ -144,7 +162,7 @@ Prerequisites are in [bench/README.md](bench/README.md).
 ## Building
 
 Bob is written in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified systems
-language. Every source file is `.rt`.
+language. The engine sources use `.rt`.
 
 - `src/*.rt`: the modeller, booleans, exporters and path tracer. Only `cli.rt` does IO; every other
   module is confined. `bazel build //:bob_proved` proves every operator, index, cast and float

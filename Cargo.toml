@@ -1,0 +1,15 @@
+[package]
+name = "bob-codex"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "tools/cargo/build.rs"
+license = "MIT"
+
+[[bin]]
+name = "bob"
+path = "tools/cargo/main.rs"
+
+[profile.release]
+strip = true
+overflow-checks = true
