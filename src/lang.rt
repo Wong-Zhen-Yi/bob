@@ -1291,6 +1291,9 @@ impl Interp {
                         if mm.smooth == rl(0.0) && self.scene.default_smooth > rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
+                        if mm.mat.pin && mm.mat.bent && mm.rest.len() != mm.verts.len() {
+                            self.scene.log.push(cat!(name, ": cut, joined or bevelled after bend(), so its pattern is not fixed to the bent shape; do bend() last"));
+                        }
                         if !name.starts_with('_') {
                             self.scene.set_part(&name, mm.clone());
                         }
@@ -1525,6 +1528,9 @@ impl Interp {
         }
         // Primitives.
         if let Some(m) = primitive(name, &a)? {
+            // The part's own coordinates are the primitive's, before at= and rot= place it.
+            let mut m = m;
+            m.mat.frame = Mat::ident();
             return Ok(mesh_val(place(m, &a)?));
         }
         // Operations on meshes (first argument).
@@ -1764,6 +1770,7 @@ impl Interp {
             "mat" | "material" => 15,
             "color" => 16,
             "shader" => 17,
+            "bend" => 18,
             _ => return Ok(None),
         };
         let mut m = a.mesh(0, "part")?;
@@ -1903,7 +1910,25 @@ impl Interp {
                 }
                 m
             }
-            _ => m,
+            _ => {
+                let path = match a.get(1, "path").and_then(to_pts3) { Some(x) => x, None => return Err(st("bend: path must be [(x,y,z), ...]: a base, the joints, a tip")) };
+                let turns = match a.get(2, "turns").and_then(placements) { Some(x) => x, None => return Err(st("bend: turns must be (rx,ry,rz) or a list of them, one for each joint")) };
+                if turns.is_empty() || path.len() != turns.len().plus(2) {
+                    return Err(cat!("bend: ", turns.len(), " turns need a path of ", turns.len().plus(2), " points (a base, one joint for each turn, a tip), got ", path.len()));
+                }
+                let mut i = 1;
+                while i < path.len() {
+                    if path[i].sub(path[i - 1]).len() < rl(1e-9) {
+                        return Err(cat!("bend: points ", i.minus(1), " and ", i, " of the path are the same"));
+                    }
+                    i += 1;
+                }
+                let b = a.num(3, "blend", rl(0.0))?;
+                if !b.is_finite() || b < rl(0.0) {
+                    return Err(st("bend: blend must be 0 or more metres"));
+                }
+                m.bend(&path, &turns, b)
+            }
         }))
     }
 
@@ -2033,6 +2058,9 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.ti = ti;
     }
     m.tscale = fmax(a.num(99, "tscale", m.tscale)?, rl(1e-3));
+    if a.kw("space").is_some() {
+        m.pin = is(&a.choice("space", "", &["world", "part"])?, "part");
+    }
     Ok(())
 }
 
@@ -2657,10 +2685,15 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, w, segs=1) shell(t,open_top=true) solidify(t) subsurf(levels)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
+ bend([base,joint,...,tip], [(rx,ry,rz),...], blend=m): turns everything past each joint, smoothly within blend of it (sleeves, hoses, necks); do it
+  after cuts and bevels, on a part with enough rings to bend
  smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
 Materials (Principled BSDF): mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=,
  emissive=(r,g,b), emission=strength, shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple (water streaks; bump=8), color2=, scale=, bump=, lit=, round=m, wear=, dirt=)
- texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (Radiance .hdr; tools/totex.py converts photos) boxed onto any mesh in world space, tiles tscale metres wide; color= tints, bump= is the height map's strength (it may be the texture= file)
+ texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (Radiance .hdr; tools/totex.py converts photos) boxed onto any mesh, tiles tscale metres wide; color= tints, bump= is the height map's strength (it may be the texture= file)
+ space=world|part: world (default) lays patterns, photos, wear and brushing along the scene's axes, so they slide over a part that turns
+  (photos also over one that moves); part fixes them to the part through move, rot, at=, align and bend, before or after mat.
+  Use part for anything animated. A scale() after mat(space=part) stretches the pattern too, one before it does not
  round=m: hard edges shade as if rounded over m metres (no geometry change); render(round=) sets it for every material
  wear=0..1: smudges and wiped patches (gloss and tone vary over ~4 cm), fine grain that dulls reflections; fades with distance
  dirt=0..1: grime darkens and dulls crevices and inside corners (one short occlusion ray per hit)

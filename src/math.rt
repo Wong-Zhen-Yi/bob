@@ -203,6 +203,32 @@ impl Mat {
             m[8] * p.x + m[9] * p.y + m[10] * p.z,
         )
     }
+    /// The inverse of an affine matrix whose scale is not zero.
+    #[inline(never)]
+    pub fn inverse(&self) -> Mat {
+        let m = &self.m;
+        let k = 1.0 / self.det();
+        let r = [
+            (m[5] * m[10] - m[6] * m[9]) * k, (m[2] * m[9] - m[1] * m[10]) * k, (m[1] * m[6] - m[2] * m[5]) * k,
+            (m[6] * m[8] - m[4] * m[10]) * k, (m[0] * m[10] - m[2] * m[8]) * k, (m[2] * m[4] - m[0] * m[6]) * k,
+            (m[4] * m[9] - m[5] * m[8]) * k, (m[1] * m[8] - m[0] * m[9]) * k, (m[0] * m[5] - m[1] * m[4]) * k,
+        ];
+        let t = |i: usize| -(r[i] * m[3] + r[i + 1] * m[7] + r[i + 2] * m[11]);
+        Mat { m: [r[0], r[1], r[2], t(0), r[3], r[4], r[5], t(3), r[6], r[7], r[8], t(6)] }
+    }
+    #[inline(never)]
+    pub fn points(&self, ps: &Vec<V3>) -> Vec<V3> {
+        ps.iter().map(|p| self.point(*p)).collect()
+    }
+    /// True for a move or a turn: no scale, no shear and no mirror.
+    #[inline(never)]
+    pub fn is_rigid(&self) -> bool {
+        let c = |i: usize| v3(self.m[i], self.m[4 + i], self.m[8 + i]);
+        let (x, y, z) = (c(0), c(1), c(2));
+        let e = rl(1e-9);
+        (x.len2() - 1.0).abs() < e && (y.len2() - 1.0).abs() < e && (z.len2() - 1.0).abs() < e
+            && x.dot(y).abs() < e && y.dot(z).abs() < e && z.dot(x).abs() < e && self.det() > rl(0.0)
+    }
     #[inline(never)]
     pub fn det(&self) -> Real {
         let m = &self.m;

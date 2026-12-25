@@ -285,10 +285,26 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             push_u32(&mut bin, *i);
         }
         let len_i = bin.len().minus(off_i);
+        // space=part: where each corner sits in the part's own coordinates (Bob's axes), so a
+        // viewer can draw the pattern on the surface however a skeleton moves it.
+        let own = if m.mat.pin && (m.mat.sk != 0 || m.mat.fx.y > rl(0.0)) { Some(m.own_corners()) } else { None };
+        let off_o = bin.len();
+        if let Some((q, _, _)) = &own {
+            for p in q {
+                push_f32(&mut bin, p.x);
+                push_f32(&mut bin, p.y);
+                push_f32(&mut bin, p.z);
+            }
+        }
+        let len_o = bin.len().minus(off_o);
         put!(views, Sep);
         put!(views, "{\"buffer\":0,\"byteOffset\":", off_p, ",\"byteLength\":", len_p, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_n, ",\"byteLength\":", len_n, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
         put!(accessors, Sep);
         put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":5125,\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
+        if let Some((q, _, _)) = &own {
+            put!(views, ",{\"buffer\":0,\"byteOffset\":", off_o, ",\"byteLength\":", len_o, ",\"target\":34962}");
+            put!(accessors, ",{\"bufferView\":", n_view.plus(3), ",\"componentType\":5126,\"count\":", q.len(), ",\"type\":\"VEC3\"}");
+        }
         let mt = &m.mat;
         let mut ext = String::new();
         if mt.emission_strength != rl(1.0) && mt.emissive.max_comp() > rl(0.0) {
@@ -326,18 +342,27 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         if !ext.is_empty() {
             put!(materials, ",\"extensions\":{", ext, '}');
         }
-        if !mt.shader.is_empty() {
-            put!(materials, ",\"extras\":{\"bob_shader\":", Js(&mt.shader), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale), '}');
+        if !mt.shader.is_empty() || own.is_some() {
+            put!(materials, ",\"extras\":{\"bob_shader\":", Js(&mt.shader), ",\"bob_color\":[", Jf(mt.color.x), ',', Jf(mt.color.y), ',', Jf(mt.color.z), "],\"bob_color2\":[", Jf(mt.color2.x), ',', Jf(mt.color2.y), ',', Jf(mt.color2.z), "],\"bob_scale\":", Jf(mt.shader_scale));
+            if let Some((_, mid, half)) = &own {
+                put!(materials, ",\"bob_space\":\"part\",\"bob_mid\":[", Jf(mid.x), ',', Jf(mid.y), ',', Jf(mid.z), "],\"bob_half\":", Jf(*half), ",\"bob_plank\":", Jf(mt.snow), ",\"bob_wear\":", Jf(mt.fx.y));
+            }
+            put!(materials, '}');
         }
         put!(materials, '}');
         put!(meshes, Sep);
-        put!(meshes, "{\"name\":", Js(name), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1), "},\"indices\":", n_acc.plus(2), ",\"material\":", pi, "}]}");
+        put!(meshes, "{\"name\":", Js(name), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1));
+        if own.is_some() {
+            put!(meshes, ",\"_BOB_OWN\":", n_acc.plus(3));
+        }
+        put!(meshes, "},\"indices\":", n_acc.plus(2), ",\"material\":", pi, "}]}");
         put!(nodes, Sep);
         put!(nodes, "{\"name\":", Js(name), ",\"mesh\":", pi, '}');
         put!(node_ids, Sep);
         put!(node_ids, pi);
-        n_acc = n_acc.plus(3);
-        n_view = n_view.plus(3);
+        let used = if own.is_some() { 4 } else { 3 };
+        n_acc = n_acc.plus(used);
+        n_view = n_view.plus(used);
         pi = pi.plus(1);
     }
     // Lights and camera.

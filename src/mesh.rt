@@ -61,6 +61,14 @@ pub struct Material {
     pub sss: Real,
     pub sss_radius: V3,
     pub sss_color: V3,
+    /// space=part: patterns and photos are looked up in the part's own coordinates, so they stay
+    /// on the surface when the part moves, turns or bends. Off: in world axes.
+    pub pin: bool,
+    /// Where the part stands now: takes its own coordinates (those of the primitive it started
+    /// from) to the world. Kept with the material because every operation carries that along.
+    pub frame: Mat,
+    /// The part went through bend(), so only `Mesh::rest` knows its own coordinates.
+    pub bent: bool,
 }
 
 impl Clone for Material {
@@ -96,6 +104,9 @@ impl Clone for Material {
             sss: self.sss,
             sss_radius: self.sss_radius,
             sss_color: self.sss_color,
+            pin: self.pin,
+            frame: self.frame,
+            bent: self.bent,
         }
     }
 }
@@ -192,6 +203,9 @@ impl Material {
             sss: rl(0.0),
             sss_radius: vf(0.003, 0.0015, 0.001),
             sss_color: V3::zero(),
+            pin: false,
+            frame: Mat::ident(),
+            bent: false,
         }
     }
 }
@@ -203,20 +217,22 @@ pub struct Mesh {
     pub mat: Material,
     /// Smooth-shading crease angle in degrees, 0 = flat.
     pub smooth: Real,
+    /// After bend(): each vertex in the part's own coordinates, as it was before. Otherwise empty.
+    pub rest: Vec<V3>,
 }
 
 impl Clone for Mesh {
     /// Field by field and out of line: a derived clone is inlined at every use.
     #[inline(never)]
     fn clone(&self) -> Mesh {
-        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: self.mat.clone(), smooth: self.smooth }
+        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: self.mat.clone(), smooth: self.smooth, rest: self.rest.clone() }
     }
 }
 
 impl Mesh {
     #[inline(never)]
     pub fn new() -> Mesh {
-        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Material::default_mat(), smooth: rl(0.0) }
+        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Material::default_mat(), smooth: rl(0.0), rest: Vec::new() }
     }
 
     #[inline(never)]
@@ -227,6 +243,7 @@ impl Mesh {
 
     pub fn append(&mut self, o: &Mesh) {
         let base = self.verts.len().u32();
+        self.rest.clear();
         for p in &o.verts {
             self.verts.push(*p);
         }
@@ -239,8 +256,85 @@ impl Mesh {
         }
     }
 
+    /// Moves the part's own coordinates along with it. A scale stretches the pattern only once
+    /// space=part is set: before that it still shapes the part, and `scale=` keeps its metres.
+    #[inline(never)]
+    fn carry(&mut self, m: &Mat) {
+        let f = &mut self.mat.frame;
+        if self.mat.pin || m.is_rigid() {
+            *f = m.mul(f);
+        } else {
+            let o = m.point(v3(f.m[3], f.m[7], f.m[11]));
+            f.m[3] = o.x;
+            f.m[7] = o.y;
+            f.m[11] = o.z;
+        }
+    }
+
+    /// For space=part: the corners of the triangles `shade` makes, in the part's own coordinates,
+    /// with the point its pattern counts from and half its own height.
+    pub fn own_corners(&self) -> (Vec<V3>, V3, Real) {
+        let (vs, ts) = self.tri_mesh();
+        // bend() leaves triangles, so tri_mesh adds no vertex to a part that has `rest`.
+        let own = if self.rest.len() == vs.len() { self.rest.clone() } else { self.mat.frame.inverse().points(&vs) };
+        let mut lo = V3::splat(rl(1e300));
+        let mut hi = V3::splat(rl(-1e300));
+        for p in own.iter().take(self.verts.len()) {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        // A pattern counts from the part's own origin, which cutting it leaves in place; the
+        // shaders that span the part need its middle.
+        let k = self.mat.sk;
+        let mid = if k == SH_GRADIENT || k == SH_ALPINE || k == SH_WINDOWS { lo.add(hi).mul(rl(0.5)) } else { V3::zero() };
+        let mut out = Vec::with_capacity(ts.len().times(3));
+        for t in &ts {
+            for i in t {
+                out.push((*own.at(*i as usize)));
+            }
+        }
+        (out, mid, fmax(hi.z - lo.z, rl(0.0)) * 0.5)
+    }
+
+    /// Bends the part along `path` (a base, one joint for each of `turns`, a tip): everything
+    /// past a joint turns about it, joints nearer the tip first, so a turn carries the ones
+    /// after it. `blend` metres either side of a joint share the turn smoothly.
+    pub fn bend(&self, path: &Vec<V3>, turns: &Vec<V3>, blend: Real) -> Mesh {
+        // On triangles, so a bent face stays flat and no vertex is added later.
+        let (vs, ts) = self.tri_mesh();
+        let mut out = Mesh { verts: vs, faces: ts.iter().map(|t| vec![t[0], t[1], t[2]]).collect(), mat: self.mat.clone(), smooth: self.smooth, rest: Vec::new() };
+        let own = if self.rest.len() == self.verts.len() && self.rest.len() == out.verts.len() {
+            self.rest.clone()
+        } else {
+            self.mat.frame.inverse().points(&out.verts)
+        };
+        out.rest = own;
+        out.mat.bent = true;
+        let start = out.verts.clone();
+        let mut k = turns.len();
+        while k > 0 {
+            let j = (*path.at(k));
+            let along = j.sub((*path.at(k.minus(1)))).norm().add((*path.at(k.plus(1))).sub(j).norm()).norm();
+            let t = (*turns.at(k.minus(1)));
+            let mut i = 0;
+            while i < out.verts.len() {
+                let s = (*start.at(i)).sub(j).dot(along);
+                let w = if blend > rl(0.0) { smooth_step(-blend, blend, s) } else if s > rl(0.0) { rl(1.0) } else { rl(0.0) };
+                if w > rl(0.0) {
+                    // A share of the turn, not a mix of positions: a tube keeps its width.
+                    let p = (*out.verts.at(i));
+                    (*out.verts.at_mut(i)) = j.add(Mat::euler_deg(t.mul(w)).vector(p.sub(j)));
+                }
+                i += 1;
+            }
+            k -= 1;
+        }
+        out
+    }
+
     #[inline(never)]
     pub fn transform(&mut self, m: &Mat) {
+        self.carry(m);
         let mut i = 0;
         while i < self.verts.len() {
             self.verts[i] = m.point(self.verts[i]);

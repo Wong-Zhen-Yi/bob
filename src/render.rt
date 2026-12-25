@@ -28,6 +28,7 @@ struct TriAttr {
     n2: V3,
     mat: u32,
     edge: u32, // rounded-edge record (Ctx::edges), u32::MAX = none
+    own: u32,  // corners in the part's own coordinates (Ctx::own), u32::MAX = pattern in world axes
 }
 
 #[derive(Clone, Copy)]
@@ -392,6 +393,9 @@ struct Surf {
     ng: V3, // geometric normal, facing the ray's side
     front: bool,
     mat: usize,
+    tri: usize, // triangle and place on it, usize::MAX = the ground
+    u: Real,
+    v: Real,
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
@@ -575,6 +579,7 @@ struct Mat {
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
     lam: bool,  // plain Lambert (where a subsurface walk leaves the surface)
+    brush: V3,  // rough direction of brushed metal fixed to its part, zero = by the world's axes
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
@@ -723,9 +728,50 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             edge: m.edge,
             asp: (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt(),
             lam: false,
+            brush: V3::zero(),
         },
         nn,
     )
+}
+
+/// Vector v given in the frame `a` (two edges of a triangle and its normal), in frame `b`.
+#[inline(never)]
+fn reframe(v: V3, a: &[V3; 3], b: &[V3; 3]) -> V3 {
+    let (g11, g12, g22) = (a[0].len2(), a[0].dot(a[1]), a[1].len2());
+    let (p, q) = (v.dot(a[0]), v.dot(a[1]));
+    let k = 1.0 / (g11 * g22 - g12 * g12);
+    b[0].mul((g22 * p - g12 * q) * k).add(b[1].mul((g11 * q - g12 * p) * k)).add(b[2].mul(v.dot(a[2])))
+}
+
+/// The material at a hit. With space=part it is worked out at the same spot of the part in the
+/// part's own coordinates, with the normal turned along, and the answer is turned back.
+#[inline(never)]
+fn surface(c: &Ctx, s: &Surf, n: V3, d: V3, fp: Real) -> (Mat, V3) {
+    let raw = &(*c.mats.at(s.mat));
+    let tex = (*c.tex.at(s.mat));
+    let k = if s.tri == usize::MAX { u32::MAX } else { (*c.bvh.attrs.at(s.tri)).own };
+    if k != u32::MAX {
+        let t = &(*c.bvh.tris.at(s.tri));
+        let q = &(*c.own.at(k as usize));
+        let (r1, r2) = (q[1].sub(q[0]), q[2].sub(q[0]));
+        let (gw, gr) = (t.e1.cross(t.e2), r1.cross(r2));
+        if gw.len2() > rl(1e-60) && gr.len2() > rl(1e-60) {
+            // Mirroring reversed the triangles, so there the part's own outside is the other way.
+            let gr = if raw.frame.det() < rl(0.0) { gr.neg() } else { gr };
+            let fw = [t.e1, t.e2, gw.norm()];
+            let fr = [r1, r2, gr.norm()];
+            let p = q[0].add(r1.mul(s.u)).add(r2.mul(s.v));
+            let nl = reframe(n, &fw, &fr).norm();
+            let (mut m, nn) = eval_material(raw, p, nl, tex, reframe(d, &fw, &fr).norm(), fp, c.imgs);
+            if m.asp < rl(1.0) {
+                m.brush = reframe(brush_frame(nl, V3::zero()).0, &fr, &fw);
+            }
+            // Only a pattern that tilts the normal needs the way back.
+            let nn = if nn.sub(nl).len2() < rl(1e-20) { n } else { reframe(nn, &fr, &fw).norm() };
+            return (m, nn);
+        }
+    }
+    eval_material(raw, s.p, n, tex, d, fp, c.imgs)
 }
 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
@@ -864,19 +910,24 @@ fn fresnel_metal(c: Real, r: Real, g: Real) -> Real {
 }
 
 /// Brush frame of an anisotropic surface: t, the rough direction, runs around vertical faces
-/// (the grooves run up them) and along x on flat tops and bottoms (grooves along y).
+/// (the grooves run up them) and along x on flat tops and bottoms (grooves along y). `fixed` is
+/// that direction already worked out for a part that carries its grooves along, else zero.
 #[inline(never)]
-fn brush_frame(n: V3) -> (V3, V3) {
-    let c = vf(0.0, 0.0, 1.0).cross(n);
-    let t = c.add(vf(0.3, 0.0, 0.0).mul(fmax(1.0 - c.len() * 5.0, rl(0.0))));
+fn brush_frame(n: V3, fixed: V3) -> (V3, V3) {
+    let t = if fixed.len2() > rl(0.0) {
+        fixed
+    } else {
+        let c = vf(0.0, 0.0, 1.0).cross(n);
+        c.add(vf(0.3, 0.0, 0.0).mul(fmax(1.0 - c.len() * 5.0, rl(0.0))))
+    };
     let t = t.sub(n.mul(t.dot(n))).norm();
     (t, n.cross(t))
 }
 
 /// Anisotropic GGX: D(h) and Smith G1(v) with alphas a / asp along t and a * asp along b.
 #[inline(never)]
-fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real) -> (Real, Real) {
-    let (t, b) = brush_frame(n);
+fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real, fixed: V3) -> (Real, Real) {
+    let (t, b) = brush_frame(n, fixed);
     let (ax, ay) = (fmin(a / asp, rl(1.0)), a * asp);
     let (hx, hy, hz) = (h.dot(t) / ax, h.dot(b) / ay, n.dot(h));
     let k = hx * hx + hy * hy + hz * hz;
@@ -906,8 +957,8 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
         f = schlick(V3::splat(rl(0.04)), vh).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
     }
     let (d, g) = if m.asp < rl(1.0) {
-        let (d, go) = aniso_dg(n, h, wo, a, m.asp);
-        (d, go * aniso_dg(n, h, wi, a, m.asp).1)
+        let (d, go) = aniso_dg(n, h, wo, a, m.asp, m.brush);
+        (d, go * aniso_dg(n, h, wi, a, m.asp, m.brush).1)
     } else {
         (ggx_d(nh, a), smith_g1(nl, a) * smith_g1(nv, a))
     };
@@ -991,7 +1042,7 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
     let a = m.rough * m.rough;
     let mut p = pd * nl / PI
         + ps * if m.asp < rl(1.0) {
-            let (d, g) = aniso_dg(n, h, wo, a, m.asp);
+            let (d, g) = aniso_dg(n, h, wo, a, m.asp, m.brush);
             d * g / (4.0 * fmax(n.dot(wo), rl(1e-6)))
         } else {
             ggx_pdf(n, wo, h, a)
@@ -1326,6 +1377,7 @@ struct Ctx<'a> {
     env: &'a Env<'a>,
     edges: &'a Vec<V3>,
     imgs: &'a Vec<Img>,
+    own: &'a Vec<[V3; 3]>,
 }
 
 #[inline(never)]
@@ -1371,7 +1423,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
             n = n.sub(d.mul(0.02 - cv)).norm();
         }
         best_t = h.t;
-        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize });
+        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, tri: h.tri, u: h.u, v: h.v });
     }
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
@@ -1381,7 +1433,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
                 let up = d.z < rl(0.0);
                 let nn = if up { vf(0.0, 0.0, 1.0) } else { vf(0.0, 0.0, -1.0) };
                 best_t = t;
-                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm });
+                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm, tri: usize::MAX, u: rl(0.0), v: rl(0.0) });
             }
         }
     }
@@ -1445,7 +1497,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = le.lum() * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
+    let le = if mt.sk == 0 { le } else { surface(c, &Surf { p: q, n: ng, ng, front: true, mat: mi, tri: k, u: r1 * (1.0 - r2), v: r1 * r2 }, ng, ng, rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1593,7 +1645,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs);
+        let (mut m, n) = surface(c, &s, s.n, d, travel * c.pix * (1.0 + 30.0 * blur));
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
             // lobes seen after a diffuse bounce are blurred, which removes
@@ -1727,7 +1779,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), lam: true };
+                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), lam: true, brush: V3::zero() };
                     }
                     None => break,
                 }
@@ -1794,7 +1846,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             let (tb, ax, ay) = if r >= pd + ps {
                 (onb(n), m.cc_a, m.cc_a)
             } else if m.asp < rl(1.0) {
-                (brush_frame(n), fmin(a / m.asp, rl(1.0)), a * m.asp)
+                (brush_frame(n, m.brush), fmin(a / m.asp, rl(1.0)), a * m.asp)
             } else {
                 (onb(n), a, a)
             };
@@ -1979,6 +2031,8 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
+    // Per triangle of parts whose pattern is fixed to them: its corners in the part's coordinates.
+    let mut own: Vec<[V3; 3]> = Vec::new();
     for m in parts {
         let sh = shade(m);
         let mi = mats.len().u32();
@@ -2020,9 +2074,21 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 }
             }
         }
+        let mut ob = u32::MAX;
+        if mt.pin {
+            let (q, mid, half) = m.own_corners();
+            tex.push((mid, half));
+            if q.len() == sh.idx.len() {
+                ob = own.len().u32();
+                for t in q.chunks_exact(3) {
+                    own.push([t[0], t[1], t[2]]);
+                }
+            }
+        } else {
+            let (plo, phi) = m.bbox();
+            tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
+        }
         mats.push(mt);
-        let (plo, phi) = m.bbox();
-        tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
         let mut k = 0;
         while k.plus(2) < sh.idx.len() {
             let a = (*sh.idx.at(k)) as usize;
@@ -2032,7 +2098,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
             hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
             tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
-            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32()) } });
+            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32()) }, own: if ob == u32::MAX { ob } else { ob.plus((k / 3).u32()) } });
             k = k.plus(3);
         }
     }
@@ -2077,7 +2143,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let cam = frame_camera(sc, lo, hi, rl(w.f64()) / h.f64());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env, edges: &edges, imgs: &sc.images };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env, edges: &edges, imgs: &sc.images, own: &own };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
