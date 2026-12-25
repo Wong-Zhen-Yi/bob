@@ -235,6 +235,39 @@ class SolidTests(unittest.TestCase):
         # One bare point.
         self.assertAlmostEqual(self.part("a = hull(box(1,1,1), (0,0,2))\n")["volume"], 1.5, places=9)
 
+    def test_hull_never_folds(self):
+        # Points nearly in line whose last digits are cut off: the surface once came back over itself.
+        out = bob("a = hull([(-0.66912394,-0.74149518,-0.04957875),(0.07163804,-0.13076188,0.98882219),(2.29070774,-2.10504049,0.5669767),"
+                  "(-0.52584785,-1.00301893,1.92806563),(-5.37737306,-7.8503135,8.45319093),(-6.046497,-8.59180869,8.40361218),(-5.30573502,-7.98107538,9.44201312)])")
+        self.assertAlmostEqual(out["parts"]["a"]["surface_area"], 69.566695, places=4)
+        for seed in range(40):
+            r = random.Random(seed)
+            turn = [r.uniform(0, 6.28) for _ in range(3)]
+            n = r.choice([6, 12, 24])
+            points = []
+            for i in range(n):
+                for z in (0, 0.25, 0.5, 0.75, 1):
+                    x, y = math.cos(2 * math.pi * i / n), math.sin(2 * math.pi * i / n)
+                    for k, a in enumerate(turn):
+                        x, y, z = (x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a), z) if k != 1 else (x, y * math.cos(a) - z * math.sin(a), y * math.sin(a) + z * math.cos(a))
+                    points.append(f"({x:.{7 + seed % 4}f},{y:.{7 + seed % 4}f},{z:.{7 + seed % 4}f})")
+            part = bob(f"a = hull([{','.join(points)}])", "--solid")["parts"]["a"]
+            area = n / 2 * math.sin(2 * math.pi / n)
+            self.assertAlmostEqual(part["volume"], area, places=5, msg=seed)
+            self.assertAlmostEqual(part["surface_area"], 2 * area + 2 * n * math.sin(math.pi / n), places=5, msg=seed)
+
+    def test_loft_outlines_that_are_fine_or_not(self):
+        # A rack turned by an odd angle: the tooth tops lie on one line but for the last digit.
+        rack = [(0, -1), (3.06, -1)] + [(x + u, v) for x in (2.06, 1.03) for u, v in ((1, 1), (0, 1), (0, 0), (-0.03, 0))] + [(1, 1), (0, 1)]
+        for deg in (7.78, 12.3, 31.07, 58.61, 77.7):
+            c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            ring = "[" + ",".join(f"({x * c - y * s!r},{x * s + y * c!r})" for x, y in rack) + "]"
+            self.assertAlmostEqual(bob(f"a = loft([{ring},{ring}], z=[0,1])", "--solid")["parts"]["a"]["volume"], 6.06, places=9)
+        out = bob("a = loft([[(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)],[(-1,-1,-.7),(1,-1,1.3),(1,1,1.3),(-1,1,-.7)]])")
+        self.assertIn("cut through each other", out["error"])
+        cup = "a = loft([" + ",".join(f"[({r},{r},{z}),(-{r},{r},{z}),(-{r},-{r},{z}),({r},-{r},{z})]" for r, z in ((1, 0), (1, 1), (0.9, 1), (0.9, 0.2))) + "])"
+        self.assertAlmostEqual(bob(cup, "--solid")["parts"]["a"]["volume"], 4 - 1.8 * 1.8 * 0.8, places=9)
+
     def test_large_hull(self):
         start = time.time()
         self.assertEqual(self.part("a = hull(sphere(1,segs=140,rings=142))\n")["genus"], 0)

@@ -931,23 +931,43 @@ pub fn hull(points: &Vec<V3>) -> Option<Mesh> {
             }
         }
         let Some(tris) = hull_tris(&ps, size, fmax(size * 1e-7, size * k * 0.5)) else {
-            if k > 0.0 {
-                return None;
-            }
             continue;
         };
         let mut out = Mesh::new();
         out.verts = m.verts.clone();
         out.faces = tris.iter().map(|t| t.v.iter().cloned().collect()).collect();
-        let sound = is_watertight(&out) && out.volume() > rl(0.0) && bulges(&m.verts, &tris, size * 3e-7);
+        let sound = is_watertight(&out) && out.volume() > rl(0.0) && bulges(&m.verts, &tris, size * 3e-7) && faces_out(&out, size * 1e-9);
         if sound {
-            return Some(flat_faces(&m.verts, &tris, size * 1e-9));
+            // The planes of the points as given, not of the moved ones.
+            let own: Vec<Tri> = tris.iter().map(|t| Tri { next: t.next, ..tri_of(&m.verts, t.v[0], t.v[1], t.v[2]) }).collect();
+            return Some(flat_faces(&m.verts, &own, size * 1e-9));
         }
-        if last.is_none() && is_watertight(&out) && out.volume() > size * size * size * 1e-9 {
+        if last.is_none() && is_watertight(&out) && out.volume() > size * size * size * 1e-9 && faces_out(&out, size * 1e-7) {
             last = Some(used_corners(&out));
         }
     }
     last
+}
+
+/// Whether every triangle faces away from the middle of its solid, as all faces of a convex one
+/// do. A surface folded back over itself has some that don't, though each neighbour looks right.
+/// Triangles lower than `thin` don't count: their direction is chance.
+fn faces_out(m: &Mesh, thin: Real) -> bool {
+    let mut mid = V3::zero();
+    let mut n = 0usize;
+    for f in &m.faces {
+        for v in f {
+            mid = mid.add(m.verts[*v as usize]);
+            n += 1;
+        }
+    }
+    let mid = mid.mul(rl(1.0 / n.f64()));
+    m.faces.iter().all(|f| {
+        let [a, b, c] = [0usize, 1, 2].map(|i| m.verts[f[i] as usize].sub(mid));
+        let x = b.sub(a).cross(c.sub(a));
+        let long = fmax(b.sub(a).len(), fmax(c.sub(b).len(), a.sub(c).len()));
+        x.len() <= long * thin || x.dot(a) > rl(0.0)
+    })
 }
 
 /// Whether no triangle's far corner stands above its neighbour by more than `eps`.
