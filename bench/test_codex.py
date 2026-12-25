@@ -58,6 +58,19 @@ class CodexTests(unittest.TestCase):
             self.invoke("codex", *args, success=False)
         self.assertIn("line 1", self.invoke("codex", source="a = unknown()", success=False)["error"])
 
+    def test_curved_shell_bevel_watertight_and_fast(self):
+        src = """units("mm")
+def egg(a, b, c, t) = sphere(1, segs=64, rings=32) | scale(a + t, b + t, c + t)
+_cut = box(600, 600, 600) | move(260, 0, 260)
+rim = ((egg(170, 175, 165, 8) - egg(170, 175, 165, -2)) * _cut) | bevel(convex, 1.5, segs=2) | mat("steel")
+"""
+        report = self.invoke("codex", "--solid", "-", source=src, success=True)
+        part = report["parts"]["rim"]
+        self.assertTrue(part["watertight"])
+        self.assertEqual(part["components"], 1)
+        self.assertEqual(part["non_manifold_edges"], 0)
+        self.assertLess(report["elapsed_ms"], 5000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

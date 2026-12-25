@@ -2051,6 +2051,11 @@ impl RayGrid {
     fn new(m: &Mesh) -> RayGrid {
         let tris = tri_list(m);
         let (lo, hi) = m.bbox();
+        let s = hi.sub(lo).max(V3::splat(rl(1e-9))).len();
+        RayGrid::from_tris(tris, lo, hi, s)
+    }
+
+    fn from_tris(tris: Vec<(V3, V3, V3)>, lo: V3, hi: V3, pert_scale: Real) -> RayGrid {
         let mut n = 1;
         while n.times(n) < tris.len() / 2 && n < 128 {
             n += 1;
@@ -2111,8 +2116,7 @@ impl RayGrid {
             }
             pass += 1;
         }
-        let s = ext.len();
-        RayGrid { tris, lo, cy, cz, n, start, idx, off: (3.1415926e-7 * s, 2.7182818e-7 * s) }
+        RayGrid { tris, lo, cy, cz, n, start, idx, off: (3.1415926e-7 * pert_scale, 2.7182818e-7 * pert_scale) }
     }
 
     fn inside(&self, p0: V3) -> bool {
@@ -2479,6 +2483,444 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
     }
     let merged = merge_fragments(out, &pa, true);
     Some(from_polys(merged, &a.mat, a.smooth))
+}
+
+/// Directed boundary edges of a face patch (sorted by undirected edge key), or None if non-manifold.
+fn patch_boundary(faces: &[Vec<u32>]) -> Option<Vec<(u32, u32)>> {
+    let mut raw: Vec<(u64, u32, u32)> = Vec::new();
+    for f in faces {
+        let k = f.len();
+        if k < 3 {
+            continue;
+        }
+        let mut i = 0;
+        while i < k {
+            let u = (*f.at(i));
+            let v = (*f.at((i.plus(1)) % k));
+            if u != v {
+                let key = if u < v { pkey(u, v) } else { pkey(v, u) };
+                raw.push((key, u, v));
+            }
+            i = i.plus(1);
+        }
+    }
+    let ks: Vec<u64> = raw.iter().map(|e| e.0).collect();
+    let ord = sort_order(&ks);
+    let mut bnd: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < ord.len() {
+        let key = raw[ord[i]].0;
+        let lo = (key >> 32).u32();
+        let mut fwd = 0usize;
+        let mut rev = 0usize;
+        let mut j = i;
+        while j < ord.len() && raw[ord[j]].0 == key {
+            if raw[ord[j]].1 == lo {
+                fwd = fwd.plus(1);
+            } else {
+                rev = rev.plus(1);
+            }
+            j = j.plus(1);
+        }
+        if fwd.plus(rev) > 2 {
+            return None;
+        }
+        if fwd == 1 && rev == 1 {
+            // Interior manifold edge cancels cleanly.
+        } else if fwd == 1 && rev == 0 {
+            let e = raw[ord[i]];
+            bnd.push((e.1, e.2));
+        } else if fwd == 0 && rev == 1 {
+            let e = raw[ord[i]];
+            bnd.push((e.1, e.2));
+        } else {
+            return None;
+        }
+        i = j;
+    }
+    Some(bnd)
+}
+
+/// Fast localized in-place subtraction of a small cutter `b` from a large mesh `a`.
+/// Touches only the faces of `a` whose bounding boxes overlap `b` and verifies exact seam boundary
+/// matching (`∂patch == ∂near_a`) when `closed` is true. Returns `true` if applied cleanly, or
+/// `false` (leaving `a` unchanged) so the caller can fall back to the full boolean.
+pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
+    if a.faces.is_empty() || b.faces.is_empty() {
+        return true;
+    }
+    let (alo, ahi) = a.bbox();
+    let (blo, bhi) = b.bbox();
+    if !boxes_overlap(alo, ahi, blo, bhi, rl(0.0)) {
+        return true;
+    }
+    let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
+    let eps = 1e-9 * scale;
+    let pad = 1e-7 * scale;
+    let box_pad = 1e-5 * scale;
+
+    let mut near_idx: Vec<usize> = Vec::new();
+    let mut ray_tris_a: Vec<(V3, V3, V3)> = Vec::new();
+    let mut fi = 0;
+    while fi < a.faces.len() {
+        let f = &a.faces[fi];
+        if f.len() >= 3 {
+            let v0 = (*a.verts.at(f[0] as usize));
+            let mut flo = v0;
+            let mut fhi = v0;
+            let mut vi = 1;
+            while vi < f.len() {
+                let p = (*a.verts.at(f[vi] as usize));
+                flo = flo.min(p);
+                fhi = fhi.max(p);
+                vi = vi.plus(1);
+            }
+            if boxes_overlap(flo, fhi, blo, bhi, box_pad) {
+                near_idx.push(fi);
+            }
+            if fhi.x >= blo.x - box_pad
+                && fhi.y >= blo.y - box_pad
+                && flo.y <= bhi.y + box_pad
+                && fhi.z >= blo.z - box_pad
+                && flo.z <= bhi.z + box_pad
+            {
+                let mut k = 1;
+                while k.plus(1) < f.len() {
+                    ray_tris_a.push((v0, (*a.verts.at(f[k] as usize)), (*a.verts.at(f[k.plus(1)] as usize))));
+                    k = k.plus(1);
+                }
+            }
+        }
+        fi = fi.plus(1);
+    }
+    if near_idx.is_empty() {
+        return true;
+    }
+    // Only use patch path when it actually narrows the work meaningfully.
+    if near_idx.len().times(3) >= a.faces.len() {
+        return false;
+    }
+
+    // Build polygons for ONLY the near faces of `a`.
+    let mut pa: Vec<(Poly, usize)> = Vec::with_capacity(near_idx.len());
+    let mut near_faces_orig: Vec<Vec<u32>> = Vec::with_capacity(near_idx.len());
+    let mut near_verts: Vec<u32> = Vec::new();
+    for idx_ref in &near_idx {
+        let f = &a.faces[*idx_ref];
+        near_faces_orig.push(f.clone());
+        let mut pts: Vec<V3> = Vec::with_capacity(f.len());
+        for vi in f {
+            near_verts.push(*vi);
+            pts.push((*a.verts.at(*vi as usize)));
+        }
+        let n = a.face_normal(f);
+        if n.len() > rl(1e-12) {
+            let w = n.dot(pts[0]);
+            pa.push((Poly { v: pts, n, w, id: pa.len().u32() }, 0));
+        }
+    }
+    sort_dedup_u32(&mut near_verts);
+
+    let mut pb = to_polys(b);
+    let na = pa.len();
+    let nb = pb.len();
+    let mut i = 0;
+    while i < nb {
+        pb[i].0.id = (na.plus(i)).u32();
+        i = i.plus(1);
+    }
+    let boxes_a: Vec<(V3, V3)> = pa.iter().map(|p| poly_box(&p.0)).collect();
+    let boxes_b: Vec<(V3, V3)> = pb.iter().map(|p| poly_box(&p.0)).collect();
+    let grid_b = Grid::new(boxes_b.clone());
+    let grid_a = Grid::new(boxes_a.clone());
+    let a_scale = ahi.sub(alo).max(V3::splat(rl(1e-9))).len();
+    let ray_a = RayGrid::from_tris(ray_tris_a, blo, bhi, a_scale);
+    let ray_b = RayGrid::new(b);
+    for p in pb {
+        pa.push(p);
+    }
+
+    let mut out_polys: Vec<Poly> = Vec::new();
+    // Side A (near faces only).
+    let mut i = 0;
+    while i < na {
+        let p = &(*pa.at(i)).0;
+        let pbx = (*boxes_a.at(i));
+        let near = grid_b.query(pbx.0, pbx.1, pad);
+        let mut crossing: Vec<&Poly> = Vec::new();
+        for j in near {
+            let q = &(*pa.at(na.plus(j as usize))).0;
+            if may_cross(p, &pbx, q, &(*boxes_b.at(j as usize)), eps) {
+                crossing.push(q);
+            }
+        }
+        if !crossing.is_empty() {
+            if let Some(polys) = face_region(p, &crossing, true, false, true, &ray_b, eps) {
+                for v in polys {
+                    out_polys.push(Poly { v, n: p.n, w: p.w, id: u32::MAX });
+                }
+                i = i.plus(1);
+                continue;
+            }
+        }
+        if crossing.is_empty() {
+            if !ray_b.inside(centroid(p)) {
+                out_polys.push(p.clone());
+            }
+            i = i.plus(1);
+            continue;
+        }
+        let frags = split_local(p.clone(), &crossing, eps);
+        for (f, tag) in frags {
+            let keep = if tag == ON_SAME {
+                false
+            } else if tag == ON_OPP {
+                true
+            } else {
+                !ray_b.inside(centroid(&f))
+            };
+            if keep {
+                out_polys.push(f);
+            }
+        }
+        i = i.plus(1);
+    }
+    // Side B.
+    let mut i = 0;
+    while i < nb {
+        let p = &(*pa.at(na.plus(i))).0;
+        let pbx = (*boxes_b.at(i));
+        let near = grid_a.query(pbx.0, pbx.1, pad);
+        let mut crossing: Vec<&Poly> = Vec::new();
+        for j in near {
+            let q = &(*pa.at(j as usize)).0;
+            if may_cross(p, &pbx, q, &(*boxes_a.at(j as usize)), eps) {
+                crossing.push(q);
+            }
+        }
+        if !crossing.is_empty() {
+            if let Some(polys) = face_region(p, &crossing, false, false, false, &ray_a, eps) {
+                for v in polys {
+                    let mut g = Poly { v, n: p.n, w: p.w, id: u32::MAX };
+                    g.flip();
+                    out_polys.push(g);
+                }
+                i = i.plus(1);
+                continue;
+            }
+        }
+        if crossing.is_empty() {
+            if ray_a.inside(centroid(p)) {
+                let mut g = p.clone();
+                g.flip();
+                out_polys.push(g);
+            }
+            i = i.plus(1);
+            continue;
+        }
+        let frags = split_local(p.clone(), &crossing, eps);
+        for (f, tag) in frags {
+            if tag != ON_NONE {
+                continue;
+            }
+            if ray_a.inside(centroid(&f)) {
+                let mut g = f;
+                g.flip();
+                out_polys.push(g);
+            }
+        }
+        i = i.plus(1);
+    }
+
+    let merged = merge_fragments(out_polys, &pa, true);
+    let a_eps = 1e-7 * a_scale;
+    // Build patch seeded with all `near_verts` so `fix_tjunctions` preserves every seam vertex
+    // (even if `face_region` or `merge_fragments` simplified a collinear seam edge).
+    let mut patch = Mesh::new();
+    patch.mat = a.mat.clone();
+    patch.smooth = a.smooth;
+    for nv in &near_verts {
+        patch.verts.push((*a.verts.at(*nv as usize)));
+    }
+    for p in merged {
+        let mut f = Vec::with_capacity(p.v.len());
+        for v in p.v {
+            // Snap to an existing vertex within a_eps if present, else append.
+            let mut found: Option<u32> = None;
+            let mut vi = 0;
+            while vi < patch.verts.len() {
+                if patch.verts[vi].sub(v).len() <= a_eps {
+                    found = Some(vi.u32());
+                    break;
+                }
+                vi = vi.plus(1);
+            }
+            if let Some(id) = found {
+                f.push(id);
+            } else {
+                let id = patch.verts.len().u32();
+                patch.verts.push(v);
+                f.push(id);
+            }
+        }
+        patch.faces.push(f);
+    }
+    fix_tjunctions(&mut patch, a_eps);
+    split_nonmanifold(&mut patch);
+
+    // Map patch vertices onto existing `near_verts` in `a` (preserving exact seam vertex IDs)
+    // plus fresh IDs appended after `a.verts.len()`. Do NOT re-merge vertices at pi >= near_verts.len()
+    // back onto `near_verts` because `split_nonmanifold` intentionally duplicates pinched vertices there.
+    let base_vid = a.verts.len().u32();
+    let mut new_verts: Vec<V3> = Vec::new();
+    let mut vmap: Vec<u32> = Vec::with_capacity(patch.verts.len());
+    let mut pi = 0;
+    while pi < patch.verts.len() {
+        if pi < near_verts.len() {
+            vmap.push(near_verts[pi]);
+        } else {
+            let id = base_vid.plus(new_verts.len().u32());
+            new_verts.push(patch.verts[pi]);
+            vmap.push(id);
+        }
+        pi = pi.plus(1);
+    }
+
+    let mut patch_faces_mapped: Vec<Vec<u32>> = Vec::with_capacity(patch.faces.len());
+    for pf in &patch.faces {
+        let mut mf: Vec<u32> = Vec::with_capacity(pf.len());
+        for vi in pf {
+            let id = vmap[*vi as usize];
+            if mf.is_empty() || mf[mf.len().minus(1)] != id {
+                mf.push(id);
+            }
+        }
+        while mf.len() > 1 && mf[0] == mf[mf.len().minus(1)] {
+            mf.pop();
+        }
+        if mf.len() >= 3 {
+            patch_faces_mapped.push(mf);
+        }
+    }
+
+    if closed {
+        let orig_bnd = match patch_boundary(&near_faces_orig) {
+            Some(b) => b,
+            None => return false,
+        };
+        // Check watertightness and chord collisions on the TRIANGULATED patch (matching `report()`
+        // and `is_watertight()`, which inspect `tri_mesh()` diagonals as well as polygon perimeters).
+        let (_, patch_tris) = patch.tri_mesh();
+        let vmap_len = vmap.len();
+        let extra_base = base_vid.plus(new_verts.len().u32());
+        let mut patch_tri_mapped: Vec<Vec<u32>> = Vec::with_capacity(patch_tris.len());
+        for t in &patch_tris {
+            let a0 = if (t[0] as usize) < vmap_len { vmap[t[0] as usize] } else { extra_base.plus(t[0].minus(vmap_len.u32())) };
+            let b0 = if (t[1] as usize) < vmap_len { vmap[t[1] as usize] } else { extra_base.plus(t[1].minus(vmap_len.u32())) };
+            let c0 = if (t[2] as usize) < vmap_len { vmap[t[2] as usize] } else { extra_base.plus(t[2].minus(vmap_len.u32())) };
+            if a0 != b0 && b0 != c0 && c0 != a0 {
+                patch_tri_mapped.push(vec![a0, b0, c0]);
+            }
+        }
+        let new_bnd = match patch_boundary(&patch_tri_mapped) {
+            Some(b) => b,
+            None => return false,
+        };
+        if orig_bnd != new_bnd {
+            return false;
+        }
+        // Guard against any new triangulated edge (u, v) between two seam vertices that already
+        // forms an edge in `far_a` (which would create a 4-face non-manifold edge on splice).
+        let mut orig_keys: Vec<u64> = Vec::new();
+        for f in &near_faces_orig {
+            let k = f.len();
+            let mut i = 0;
+            while i < k {
+                let u = (*f.at(i));
+                let v = (*f.at((i.plus(1)) % k));
+                orig_keys.push(if u < v { pkey(u, v) } else { pkey(v, u) });
+                i = i.plus(1);
+            }
+        }
+        let mut new_chords: Vec<u64> = Vec::new();
+        for f in &patch_tri_mapped {
+            let k = f.len();
+            let mut i = 0;
+            while i < k {
+                let u = (*f.at(i));
+                let v = (*f.at((i.plus(1)) % k));
+                if u < base_vid && v < base_vid {
+                    let key = if u < v { pkey(u, v) } else { pkey(v, u) };
+                    let mut in_orig = false;
+                    for ok in &orig_keys {
+                        if *ok == key {
+                            in_orig = true;
+                            break;
+                        }
+                    }
+                    if !in_orig {
+                        new_chords.push(key);
+                    }
+                }
+                i = i.plus(1);
+            }
+        }
+        if !new_chords.is_empty() {
+            let mut is_near = flags(a.faces.len(), false);
+            for idx_ref in &near_idx {
+                (*is_near.at_mut(*idx_ref)) = true;
+            }
+            let mut fi = 0;
+            while fi < a.faces.len() {
+                if !(*is_near.at(fi)) {
+                    let f = &a.faces[fi];
+                    let k = f.len();
+                    let mut i = 0;
+                    while i < k {
+                        let u = (*f.at(i));
+                        let v = (*f.at((i.plus(1)) % k));
+                        let key = if u < v { pkey(u, v) } else { pkey(v, u) };
+                        for ck in &new_chords {
+                            if *ck == key {
+                                return false;
+                            }
+                        }
+                        i = i.plus(1);
+                    }
+                }
+                fi = fi.plus(1);
+            }
+        }
+    }
+
+    // Splice patch directly into `a` in-place!
+    for nv in new_verts {
+        a.verts.push(nv);
+    }
+    let reuse = if near_idx.len() < patch_faces_mapped.len() {
+        near_idx.len()
+    } else {
+        patch_faces_mapped.len()
+    };
+    let mut k = 0;
+    while k < reuse {
+        a.faces[near_idx[k]] = patch_faces_mapped[k].clone();
+        k = k.plus(1);
+    }
+    if patch_faces_mapped.len() > near_idx.len() {
+        while k < patch_faces_mapped.len() {
+            a.faces.push(patch_faces_mapped[k].clone());
+            k = k.plus(1);
+        }
+    } else if near_idx.len() > patch_faces_mapped.len() {
+        // Remove leftover slots in reverse index order.
+        let mut rem = near_idx.len();
+        while rem > patch_faces_mapped.len() {
+            rem = rem.minus(1);
+            a.faces.swap_remove(near_idx[rem]);
+        }
+    }
+    true
 }
 
 impl Grid {

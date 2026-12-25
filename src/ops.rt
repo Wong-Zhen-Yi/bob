@@ -303,7 +303,13 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
     let closed = crate::mesh::is_watertight(&out);
     // Shells and genus of `out`, kept while it is unchanged so a run of fills reports it once.
     let mut known: Option<(usize, i64)> = None;
+    let mut used_patch = false;
     for (c, fill) in cutters {
+        if !fill && subtract_patch(&mut out, &c, closed) {
+            known = None;
+            used_patch = true;
+            continue;
+        }
         let next = boolean(&out, &c, if fill { Op::Union } else { Op::Subtract });
         // A cutter that would open a closed solid is left out: every later cut
         // of an open mesh only opens it further, so an open mesh takes every cut unchecked.
@@ -327,6 +333,10 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         if ok {
             out = next;
         }
+    }
+    if used_patch {
+        cleanup(&mut out);
+        split_nonmanifold(&mut out);
     }
     out
 }
