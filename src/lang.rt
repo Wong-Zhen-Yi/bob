@@ -1833,7 +1833,14 @@ impl Interp {
                 let sel = a.word(1, "edges", "all");
                 let w = a.num(2, "w", rl(0.1))?;
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
-                ops::bevel(&m, &sel, w, segs)
+                let b = ops::bevel(&m, &sel, w, segs);
+                if b.left > 0 {
+                    self.scene.log.push(cat!(name, ": ", b.left, " of ", b.edges, " edges left sharp (cutting them would open or split the solid)"));
+                }
+                if !b.sound {
+                    self.scene.log.push(cat!(name, ": the result is open or in more pieces than before; try a smaller w or fewer segs"));
+                }
+                b.mesh
             }
             8 | 9 => {
                 let t = a.num(1, "t", rl(0.1))?;

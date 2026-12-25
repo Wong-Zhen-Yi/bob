@@ -20,6 +20,7 @@ pin = cyl(0.011, 0.04, segs=40) | mat("brass")
 - Script axes are Z up, distances default to metres and angles are degrees. Prefix cutters and intermediates with `_` so they stay out of the scene. Give parts that move independently stable, distinct names.
 - Run `bob codex --solid assembly.pipe` first. It prints **one JSON object**. Check the exit status, `ok` and `parts`. On failure use `error` to locate the bad part or line. Stdin works with `-`.
 - `--solid` asks for one closed shell with positive volume per named part. Omit it for deliberate multi-shell parts. Check `bbox_min`, `bbox_max`, `tris`, `components`, `boundary_edges` and `non_manifold_edges` against the design. Watertight pieces can still intersect each other. Check intended gaps in the assembled pose and at travel limits.
+- Read `log` after a bevel. A line such as `bevel: 1 of 198 edges left sharp` means that cutting those edges would have opened the solid. A slightly different `w` usually rounds them too.
 - For booleans, make through-cutters extend beyond the surface. A union that touches only on an edge can leave non-manifold geometry. Review the profiles from the side before raising tessellation.
 
 ## Export and review

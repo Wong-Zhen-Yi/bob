@@ -400,7 +400,10 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
     out
 }
 
-fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real) -> Mesh {
+/// Joins polygons into a mesh. `mend` also drops flaps and, if the result is still open, tries
+/// again without touching edges whose two faces already match: threading a vertex into those
+/// can open slivers about as thin as the weld distance.
+fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, mend: bool) -> Mesh {
     let mut m = Mesh::new();
     m.mat = mat.clone();
     m.smooth = smooth;
@@ -411,8 +414,99 @@ fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real) -> Mesh {
         }
         m.faces.push(f);
     }
-    cleanup(&mut m);
+    if !mend {
+        cleanup(&mut m);
+        return m;
+    }
+    let eps = match weld_eps(&mut m) {
+        Some(e) => e,
+        None => return m,
+    };
+    let mut open = m.clone();
+    fix_tjunctions(&mut m, eps);
+    drop_flaps(&mut m);
+    if !crate::mesh::is_watertight(&m) {
+        fix_open_tjunctions(&mut open, eps, &Vec::new());
+        drop_flaps(&mut open);
+        if crate::mesh::is_watertight(&open) {
+            return open;
+        }
+    }
     m
+}
+
+/// Drops pairs of faces that run through the same vertices in opposite directions: a flap
+/// that bounds no volume. Each edge loses one use either way, so a closed mesh stays closed.
+/// A grazing cut can leave such a flap; the next weld would glue it to the solid along edges
+/// that then have four faces, and every later cut of that solid would come out open.
+pub fn drop_flaps(m: &mut Mesh) -> bool {
+    let mut keys: Vec<u64> = Vec::with_capacity(m.faces.len());
+    let mut lows: Vec<usize> = Vec::with_capacity(m.faces.len());
+    for f in &m.faces {
+        let k = f.len();
+        let mut lo = 0;
+        let mut i = 1;
+        while i < k {
+            if (*f.at(i)) < (*f.at(lo)) {
+                lo = i;
+            }
+            i = i.plus(1);
+        }
+        lows.push(lo);
+        if k < 3 {
+            keys.push(u64::MAX);
+            continue;
+        }
+        let next = (*f.at((lo.plus(1)) % k));
+        let prev = (*f.at((lo.plus(k).minus(1)) % k));
+        keys.push(pkey((*f.at(lo)), if next < prev { next } else { prev }));
+    }
+    let ord = sort_order(&keys);
+    let mut gone = flags(m.faces.len(), false);
+    let mut any = false;
+    let mut i = 0;
+    while i < ord.len() {
+        let fi = (*ord.at(i));
+        let mut j = i.plus(1);
+        while !(*gone.at(fi)) && j < ord.len() && (*keys.at((*ord.at(j)))) == (*keys.at(fi)) {
+            let gi = (*ord.at(j));
+            if !(*gone.at(gi)) && opposite(m.faces.at(fi), (*lows.at(fi)), m.faces.at(gi), (*lows.at(gi))) {
+                (*gone.at_mut(fi)) = true;
+                (*gone.at_mut(gi)) = true;
+                any = true;
+            }
+            j = j.plus(1);
+        }
+        i = i.plus(1);
+    }
+    if any {
+        let mut kept: Vec<Vec<u32>> = Vec::with_capacity(m.faces.len());
+        let mut i = 0;
+        while i < m.faces.len() {
+            if !(*gone.at(i)) {
+                kept.push((*m.faces.at(i)).clone());
+            }
+            i = i.plus(1);
+        }
+        m.faces = kept;
+    }
+    any
+}
+
+/// Whether g is f run backwards; fl and gl are the places of their lowest vertices.
+fn opposite(f: &Vec<u32>, fl: usize, g: &Vec<u32>, gl: usize) -> bool {
+    let k = f.len();
+    if k < 3 || g.len() != k {
+        return false;
+    }
+    let mut i = 0;
+    while i < k {
+        if (*f.at((fl.plus(i)) % k)) != (*g.at((gl.plus(k).minus(i)) % k)) {
+            return false;
+        }
+        i = i.plus(1);
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -675,18 +769,26 @@ fn flip_all(ps: Vec<Poly>) -> Vec<Poly> {
 }
 
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
-    let mut r = boolean_checked(a, b, op);
+    let mut r = boolean_checked(a, b, op, true);
+    split_nonmanifold(&mut r);
+    r
+}
+
+/// The boolean without mending (see from_polys), for a caller that wants to see an open result:
+/// mending could close the folds of a surface that runs through itself.
+pub fn boolean_plain(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
+    let mut r = boolean_checked(a, b, op, false);
     split_nonmanifold(&mut r);
     r
 }
 
 /// Local exact boolean first; falls back to the BSP boolean if the local
 /// result of two closed inputs is not closed.
-fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
+fn boolean_checked(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Mesh {
     if a.faces.is_empty() || b.faces.is_empty() || !bbox_overlap(a, b) {
-        return boolean_impl(a, b, op);
+        return boolean_impl(a, b, op, mend);
     }
-    let local = boolean_local(a, b, op);
+    let local = boolean_local(a, b, op, mend);
     if let Some(r) = &local {
         if is_watertight(r) || !(is_watertight(a) && is_watertight(b)) {
             return local.unwrap();
@@ -695,13 +797,13 @@ fn boolean_checked(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     // Long polygons that cross at grazing angles can leave cracks that their
     // triangles don't.
     if has_polygons(a) || has_polygons(b) {
-        if let Some(r) = boolean_local(&tri_copy(a), &tri_copy(b), op) {
+        if let Some(r) = boolean_local(&tri_copy(a), &tri_copy(b), op, mend) {
             if is_watertight(&r) {
                 return r;
             }
         }
     }
-    let bsp = boolean_impl(a, b, op);
+    let bsp = boolean_impl(a, b, op, mend);
     match local {
         // Neither is closed: keep the one with fewer open edges.
         Some(r) if !is_watertight(&bsp) && open_edges(&r) < open_edges(&bsp) => r,
@@ -732,12 +834,12 @@ fn tri_copy(m: &Mesh) -> Mesh {
 }
 
 #[inline(never)]
-fn open_edges(m: &Mesh) -> usize {
+pub fn open_edges(m: &Mesh) -> usize {
     let rp = report(m);
     rp.boundary_edges.plus(rp.nonmanifold_edges)
 }
 
-fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
+fn boolean_impl(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Mesh {
     if a.faces.is_empty() {
         return if op == Op::Union { b.clone() } else { a.clone() };
     }
@@ -867,7 +969,7 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
         }
     }
     let merged = merge_fragments(out, &originals, false);
-    let r = from_polys(merged, &a.mat, a.smooth);
+    let r = from_polys(merged, &a.mat, a.smooth, mend);
     r
 }
 
@@ -1801,19 +1903,26 @@ fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, par
 }
 
 pub fn cleanup(m: &mut Mesh) {
+    if let Some(eps) = weld_eps(m) {
+        // After a weld every two vertices are more than eps apart, and
+        // fix_tjunctions only threads existing vertices into edges, so a second
+        // weld would change nothing.
+        fix_tjunctions(m, eps);
+    }
+}
+
+/// Welds the mesh and returns the distance used, or None if it has no extent.
+pub fn weld_eps(m: &mut Mesh) -> Option<Real> {
     let (lo, hi) = m.bbox();
     let diag = hi.sub(lo).len();
     if !(diag > rl(0.0)) || !diag.is_finite() {
-        return;
+        return None;
     }
     // Relative to the part's size only: an absolute floor here (1e-7 for anything under
     // a metre) welded and spliced genuinely distinct vertices of millimetre-scale parts.
     let eps = 1e-7 * diag;
     weld(m, eps);
-    // After a weld every two vertices are more than eps apart, and
-    // fix_tjunctions only threads existing vertices into edges, so a second
-    // weld would change nothing.
-    fix_tjunctions(m, eps);
+    Some(eps)
 }
 
 /// Inserts every vertex that lies on the interior of a face edge into that edge.
@@ -1835,6 +1944,17 @@ fn near_box(list: &Vec<u32>, verts: &Vec<V3>, ia: u32, ib: u32, lo: V3, hi: V3, 
 }
 
 pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
+    thread_edges(m, eps, None);
+}
+
+/// Like fix_tjunctions, but leaves every edge alone that has a partner running the other
+/// way: a T-junction always shows as an edge without one. `seam` lists the directed edges
+/// of a patch that its surroundings match.
+pub fn fix_open_tjunctions(m: &mut Mesh, eps: Real, seam: &Vec<(u32, u32)>) {
+    thread_edges(m, eps, Some(seam));
+}
+
+fn thread_edges(m: &mut Mesh, eps: Real, seam: Option<&Vec<(u32, u32)>>) {
     let n = m.verts.len();
     if n == 0 {
         return;
@@ -1877,20 +1997,42 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
             e += 1;
         }
     }
-    let nc = keys.len();
+    // Seam edges take part in the matching below as extra corners, run backwards.
+    if let Some(list) = seam {
+        for e in list {
+            ca.push(e.1);
+            cb.push(e.0);
+            keys.push(if e.0 < e.1 { pkey(e.0, e.1) } else { pkey(e.1, e.0) });
+        }
+    }
+    let nk = keys.len();
     let ord = sort_order(&keys);
     // Hits of corner c: hitv[hs[c]..hs[c] + hl[c]], in order along the edge.
-    let mut hs: Vec<usize> = vec![0; nc];
-    let mut hl: Vec<usize> = vec![0; nc];
+    let mut hs: Vec<usize> = vec![0; nk];
+    let mut hl: Vec<usize> = vec![0; nk];
     let mut hitv: Vec<u32> = Vec::new();
     let mut cand: Vec<u32> = Vec::new();
     let mut hits: Vec<(Real, u32)> = Vec::new();
     let mut r = 0;
-    while r < nc {
+    while r < nk {
         let key = (*keys.at((*ord.at(r))));
         let mut re = r.plus(1);
-        while re < nc && (*keys.at((*ord.at(re)))) == key {
+        while re < nk && (*keys.at((*ord.at(re)))) == key {
             re = re.plus(1);
+        }
+        if seam.is_some() {
+            let mut fw = 0usize;
+            let mut q = r;
+            while q < re {
+                if (*ca.at((*ord.at(q)))) < (*cb.at((*ord.at(q)))) {
+                    fw = fw.plus(1);
+                }
+                q = q.plus(1);
+            }
+            if fw.plus(fw) == re.minus(r) {
+                r = re;
+                continue;
+            }
         }
         let mut shared = false;
         let mut q = r;
@@ -2330,7 +2472,7 @@ fn centroid(p: &Poly) -> V3 {
 }
 
 /// Exact local boolean. None if the inputs are unsuitable.
-fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
+fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Option<Mesh> {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
@@ -2482,7 +2624,7 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
         i += 1;
     }
     let merged = merge_fragments(out, &pa, true);
-    Some(from_polys(merged, &a.mat, a.smooth))
+    Some(from_polys(merged, &a.mat, a.smooth, mend))
 }
 
 /// Directed boundary edges of a face patch (sorted by undirected edge key), or None if non-manifold.
@@ -2541,11 +2683,147 @@ fn patch_boundary(faces: &[Vec<u32>]) -> Option<Vec<(u32, u32)>> {
     Some(bnd)
 }
 
+fn holds_chord(f: &Vec<u32>, chords: &Vec<u64>) -> bool {
+    for c in chords {
+        let u = (*c >> 32).u32();
+        let v = (*c & 0xffff_ffff).u32();
+        let mut n = 0usize;
+        for i in f {
+            if *i == u || *i == v {
+                n = n.plus(1);
+            }
+        }
+        if n > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Face f as a mesh of its own, its vertices numbered in order.
+fn lone_face(m: &Mesh, f: &Vec<u32>) -> Mesh {
+    let mut one = Mesh::new();
+    for v in f {
+        one.verts.push((*m.verts.at(*v as usize)));
+    }
+    one.faces.push(iota(f.len()).iter().map(|i| (*i).u32()).collect());
+    one
+}
+
+/// The triangles face f is drawn with.
+fn face_tris(m: &Mesh, f: &Vec<u32>) -> Vec<(V3, V3, V3)> {
+    let (vs, ts) = lone_face(m, f).tri_mesh();
+    let mut out: Vec<(V3, V3, V3)> = Vec::with_capacity(ts.len());
+    for t in &ts {
+        out.push(((*vs.at(t[0] as usize)), (*vs.at(t[1] as usize)), (*vs.at(t[2] as usize))));
+    }
+    out
+}
+
+/// Whether the triangles of face f have one of the chords as an edge.
+fn diagonal_hit(m: &Mesh, f: &Vec<u32>, chords: &Vec<u64>) -> bool {
+    let (_, ts) = lone_face(m, f).tri_mesh();
+    for t in &ts {
+        let mut i = 0;
+        while i < 3 {
+            let x = t[i] as usize;
+            let y = t[(i.plus(1)) % 3] as usize;
+            if x < f.len() && y < f.len() {
+                let u = (*f.at(x));
+                let v = (*f.at(y));
+                let key = if u < v { pkey(u, v) } else { pkey(v, u) };
+                for c in chords {
+                    if *c == key {
+                        return true;
+                    }
+                }
+            }
+            i = i.plus(1);
+        }
+    }
+    false
+}
+
+/// Where v stands in a sorted list that holds it.
+fn place(list: &Vec<u32>, v: u32) -> u32 {
+    let mut lo = 0usize;
+    let mut hi = list.len();
+    while hi.minus(lo) > 1 {
+        let mid = lo.plus(hi) / 2;
+        if (*list.at(mid)) <= v {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.u32()
+}
+
+/// Euler characteristic of a face patch, and whether some piece of it has no edge in `seam`.
+fn patch_shape(faces: &Vec<Vec<u32>>, seam: &Vec<(u32, u32)>) -> (i64, bool) {
+    let mut vs: Vec<u32> = Vec::new();
+    let mut es: Vec<u64> = Vec::new();
+    for f in faces {
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let u = (*f.at(i));
+            let v = (*f.at((i.plus(1)) % k));
+            vs.push(u);
+            es.push(if u < v { pkey(u, v) } else { pkey(v, u) });
+            i = i.plus(1);
+        }
+    }
+    sort_dedup_u32(&mut vs);
+    sort_keys(&mut es);
+    let mut ne = 0i64;
+    let mut i = 0;
+    while i < es.len() {
+        if i == 0 || (*es.at(i)) != (*es.at(i.minus(1))) {
+            ne = ne.plus(1);
+        }
+        i = i.plus(1);
+    }
+    let mut parent: Vec<usize> = iota(vs.len());
+    for f in faces {
+        let a = place(&vs, (*f.at(0))) as usize;
+        for v in f {
+            let ra = uf_find(&mut parent, a);
+            let rb = uf_find(&mut parent, place(&vs, *v) as usize);
+            if ra != rb {
+                (*parent.at_mut(ra)) = rb;
+            }
+        }
+    }
+    let mut held = flags(vs.len(), false);
+    for e in seam {
+        let r = uf_find(&mut parent, place(&vs, e.0) as usize);
+        (*held.at_mut(r)) = true;
+    }
+    let mut loose = false;
+    let mut i = 0;
+    while i < vs.len() {
+        let r = uf_find(&mut parent, i);
+        if !(*held.at(r)) {
+            loose = true;
+        }
+        i = i.plus(1);
+    }
+    (vs.len().i64().minus(ne).plus(faces.len().i64()), loose)
+}
+
 /// Fast localized in-place subtraction of a small cutter `b` from a large mesh `a`.
 /// Touches only the faces of `a` whose bounding boxes overlap `b` and verifies exact seam boundary
 /// matching (`∂patch == ∂near_a`) when `closed` is true. Returns `true` if applied cleanly, or
 /// `false` (leaving `a` unchanged) so the caller can fall back to the full boolean.
 pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
+    // Long polygons that cross at grazing angles can leave cracks that their
+    // triangles don't, as in boolean_checked.
+    try_patch(a, b, closed, false) || (closed && try_patch(a, &tri_copy(b), closed, true))
+}
+
+/// One attempt of subtract_patch; with `tris` the faces near the cutter are cut as triangles.
+fn try_patch(a: &mut Mesh, b: &Mesh, closed: bool, tris: bool) -> bool {
     if a.faces.is_empty() || b.faces.is_empty() {
         return true;
     }
@@ -2612,6 +2890,15 @@ pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
         for vi in f {
             near_verts.push(*vi);
             pts.push((*a.verts.at(*vi as usize)));
+        }
+        if tris && f.len() > 3 {
+            for t in face_tris(a, f) {
+                if let Some(mut p) = Poly::from_pts(vec![t.0, t.1, t.2]) {
+                    p.id = pa.len().u32();
+                    pa.push((p, 0));
+                }
+            }
+            continue;
         }
         let n = a.face_normal(f);
         if n.len() > rl(1e-12) {
@@ -2765,7 +3052,25 @@ pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
         }
         patch.faces.push(f);
     }
-    fix_tjunctions(&mut patch, a_eps);
+    // The faces around the patch keep its boundary, so its edges must stay whole.
+    let orig_bnd = if closed {
+        match patch_boundary(&near_faces_orig) {
+            Some(b) => b,
+            None => return false,
+        }
+    } else {
+        Vec::new()
+    };
+    if closed {
+        let mut seam: Vec<(u32, u32)> = Vec::with_capacity(orig_bnd.len());
+        for e in &orig_bnd {
+            seam.push((place(&near_verts, e.0), place(&near_verts, e.1)));
+        }
+        fix_open_tjunctions(&mut patch, a_eps, &seam);
+    } else {
+        fix_tjunctions(&mut patch, a_eps);
+    }
+    drop_flaps(&mut patch);
     split_nonmanifold(&mut patch);
 
     // Map patch vertices onto existing `near_verts` in `a` (preserving exact seam vertex IDs)
@@ -2804,10 +3109,6 @@ pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
     }
 
     if closed {
-        let orig_bnd = match patch_boundary(&near_faces_orig) {
-            Some(b) => b,
-            None => return false,
-        };
         // Check watertightness and chord collisions on the TRIANGULATED patch (matching `report()`
         // and `is_watertight()`, which inspect `tri_mesh()` diagonals as well as polygon perimeters).
         let (_, patch_tris) = patch.tri_mesh();
@@ -2827,6 +3128,12 @@ pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
             None => return false,
         };
         if orig_bnd != new_bnd {
+            return false;
+        }
+        // Same boundary, but the cut must not leave a loose piece or open a tunnel either.
+        let (chi0, _) = patch_shape(&near_faces_orig, &orig_bnd);
+        let (chi1, loose) = patch_shape(&patch_tri_mapped, &orig_bnd);
+        if loose || chi0 != chi1 {
             return false;
         }
         // Guard against any new triangulated edge (u, v) between two seam vertices that already
@@ -2875,6 +3182,11 @@ pub fn subtract_patch(a: &mut Mesh, b: &Mesh, closed: bool) -> bool {
                 if !(*is_near.at(fi)) {
                     let f = &a.faces[fi];
                     let k = f.len();
+                    // Its triangles' diagonals count too; only faces holding a chord's both
+                    // ends need them.
+                    if k > 3 && holds_chord(f, &new_chords) && diagonal_hit(a, f, &new_chords) {
+                        return false;
+                    }
                     let mut i = 0;
                     while i < k {
                         let u = (*f.at(i));
