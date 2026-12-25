@@ -2683,23 +2683,6 @@ fn patch_boundary(faces: &[Vec<u32>]) -> Option<Vec<(u32, u32)>> {
     Some(bnd)
 }
 
-fn holds_chord(f: &Vec<u32>, chords: &Vec<u64>) -> bool {
-    for c in chords {
-        let u = (*c >> 32).u32();
-        let v = (*c & 0xffff_ffff).u32();
-        let mut n = 0usize;
-        for i in f {
-            if *i == u || *i == v {
-                n = n.plus(1);
-            }
-        }
-        if n > 1 {
-            return true;
-        }
-    }
-    false
-}
-
 /// Face f as a mesh of its own, its vertices numbered in order.
 fn lone_face(m: &Mesh, f: &Vec<u32>) -> Mesh {
     let mut one = Mesh::new();
@@ -3177,14 +3160,27 @@ fn try_patch(a: &mut Mesh, b: &Mesh, closed: bool, tris: bool) -> bool {
             for idx_ref in &near_idx {
                 (*is_near.at_mut(*idx_ref)) = true;
             }
+            let mut is_end = flags(a.verts.len(), false);
+            for ck in &new_chords {
+                (*is_end.at_mut((*ck >> 32) as usize)) = true;
+                (*is_end.at_mut((*ck & 0xffff_ffff) as usize)) = true;
+            }
             let mut fi = 0;
             while fi < a.faces.len() {
+                // Only a face that holds both ends of a chord can have it as an edge.
+                let mut ends = 0usize;
                 if !(*is_near.at(fi)) {
+                    for v in &a.faces[fi] {
+                        if (*is_end.at(*v as usize)) {
+                            ends = ends.plus(1);
+                        }
+                    }
+                }
+                if ends > 1 {
                     let f = &a.faces[fi];
                     let k = f.len();
-                    // Its triangles' diagonals count too; only faces holding a chord's both
-                    // ends need them.
-                    if k > 3 && holds_chord(f, &new_chords) && diagonal_hit(a, f, &new_chords) {
+                    // The diagonals of its triangles count too.
+                    if k > 3 && diagonal_hit(a, f, &new_chords) {
                         return false;
                     }
                     let mut i = 0;
