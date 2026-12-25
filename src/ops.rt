@@ -856,6 +856,12 @@ fn clip_convex(polys: Vec<Vec<V3>>, n: V3, w: Real) -> Vec<Vec<V3>> {
     out
 }
 
+/// The diagonal of a mesh's bounding box.
+fn span_of(m: &Mesh) -> Real {
+    let (lo, hi) = m.bbox();
+    hi.sub(lo).len()
+}
+
 /// The intersection of two convex solids, from their face planes alone: nothing in it depends on
 /// how nearly two faces coincide. None if one of them is not convex.
 pub fn meet_convex(a: &Mesh, b: &Mesh) -> Option<Mesh> {
@@ -879,12 +885,26 @@ pub fn meet_convex(a: &Mesh, b: &Mesh) -> Option<Mesh> {
         }
         out.faces.push(f);
     }
-    crate::csg::cleanup(&mut out);
+    let eps = span_of(&out) * 1e-10;
+    weld(&mut out, eps);
+    crate::csg::fix_tjunctions(&mut out, eps);
     Some(out)
 }
 
+/// One triangle of a growing hull: its corners, the triangle across each edge (corner i to
+/// i + 1), its plane, and the points still outside it.
+#[derive(Drop)]
+struct Tri {
+    v: [u32; 3],
+    next: [u32; 3],
+    n: V3,
+    w: Real,
+    live: bool,
+    above: Vec<u32>,
+}
+
 /// The smallest convex solid around the points, with whole polygons for faces. None if they lie
-/// in a plane. Found by turning a plane from each face about its edges onto the next points.
+/// in a plane. Points that stand out less than 1e-7 of the size count as inside.
 pub fn hull(points: &Vec<V3>) -> Option<Mesh> {
     let mut m = Mesh::new();
     for p in points {
@@ -892,171 +912,346 @@ pub fn hull(points: &Vec<V3>) -> Option<Mesh> {
     }
     let (lo, hi) = m.bbox();
     let size = hi.sub(lo).len();
-    if m.verts.len() < 4 || !(size > rl(0.0)) {
+    if m.verts.len() < 4 || !(size > rl(0.0)) || !size.is_finite() {
         return None;
     }
-    let eps = size * 1e-9;
-    weld(&mut m, eps * 10.0);
-    let ps = std::mem::take(&mut m.verts);
-    // The first face: from the plane under the lowest point.
-    let mut a = ps[0];
-    for p in &ps {
-        if p.z < a.z {
-            a = *p;
+    weld(&mut m, size * 1e-8);
+    // Points that almost line up can fold the surface. Then the search runs again with every
+    // point moved by a hair; the solid is made of the points as given either way.
+    let mut last: Option<Mesh> = None;
+    for k in [0.0, 1e-8, 1e-7, 1e-6, 1e-5] {
+        let mut ps = m.verts.clone();
+        if k > 0.0 {
+            let mut i = 0usize;
+            while i < ps.len() {
+                let s = i.f64() * 12.9898;
+                let hair = |a: f64| rl((((s + a).sin() * 43758.5453).fract()) * k) * size;
+                ps[i] = ps[i].add(v3(hair(0.0), hair(1.7), hair(4.1)));
+                i += 1;
+            }
         }
-    }
-    let n0 = vf(0.0, 0.0, -1.0);
-    let mut face = plane_face(&ps, a, n0, eps);
-    if face.len() < 3 {
-        let (n1, b) = turn_plane(&ps, a, vf(1.0, 0.0, 0.0), n0, eps)?;
-        face = plane_face(&ps, a, n1, eps);
-        if face.len() < 3 {
-            let (n2, _) = turn_plane(&ps, a, b.sub(a).norm(), n1, eps)?;
-            face = plane_face(&ps, a, n2, eps);
-        }
-    }
-    if face.len() < 3 {
-        return None;
-    }
-    // Directed edges that have their face.
-    let mut done: Vec<Vec<u32>> = vec![Vec::new(); ps.len()];
-    let mut work: Vec<Vec<u32>> = vec![face];
-    while let Some(f) = work.pop() {
-        let k = f.len();
-        let mut i = 0;
-        let mut seen = false;
-        while i < k {
-            seen = seen || (*done.at((*f.at(i)) as usize)).contains(f.at((i + 1) % k));
-            i += 1;
-        }
-        if seen {
+        let Some(tris) = hull_tris(&ps, size, fmax(size * 1e-7, size * k * 0.5)) else {
+            if k > 0.0 {
+                return None;
+            }
             continue;
+        };
+        let mut out = Mesh::new();
+        out.verts = m.verts.clone();
+        out.faces = tris.iter().map(|t| t.v.iter().cloned().collect()).collect();
+        let sound = is_watertight(&out) && out.volume() > rl(0.0) && bulges(&m.verts, &tris, size * 3e-7);
+        if sound {
+            return Some(flat_faces(&m.verts, &tris, size * 1e-9));
         }
-        let corners: Vec<V3> = f.iter().map(|i| (*ps.at(*i as usize))).collect();
-        let n = newell(&corners);
-        let mut i = 0;
-        while i < k {
-            let (u, v) = (f[i], f[(i + 1) % k]);
-            (*done.at_mut(u as usize)).push(v);
-            i += 1;
+        if last.is_none() && is_watertight(&out) && out.volume() > size * size * size * 1e-9 {
+            last = Some(used_corners(&out));
         }
-        let mut i = 0;
-        while i < k {
-            let (u, v) = (f[i], f[(i + 1) % k]);
-            if !(*done.at(v as usize)).contains(&u) {
-                let pu = (*ps.at(u as usize));
-                if let Some((nn, _)) = turn_plane(&ps, pu, (*ps.at(v as usize)).sub(pu).norm(), n, eps) {
-                    let g = plane_face(&ps, pu, nn, eps);
-                    if g.len() >= 3 {
-                        work.push(g);
-                    }
+    }
+    last
+}
+
+/// Whether no triangle's far corner stands above its neighbour by more than `eps`.
+fn bulges(ps: &Vec<V3>, ts: &Vec<Tri>, eps: Real) -> bool {
+    for t in ts {
+        if t.n.len2() == rl(0.0) {
+            return false;
+        }
+        for j in t.next {
+            for v in (*ts.at(j as usize)).v {
+                if t.n.dot((*ps.at(v as usize))) - t.w > eps {
+                    return false;
                 }
             }
-            i += 1;
         }
-        m.faces.push(f);
-        if m.faces.len() > ps.len() * 4 {
+    }
+    true
+}
+
+fn tri_of(ps: &Vec<V3>, a: u32, b: u32, c: u32) -> Tri {
+    let (p, q, r) = ((*ps.at(a as usize)), (*ps.at(b as usize)), (*ps.at(c as usize)));
+    let n = q.sub(p).cross(r.sub(p));
+    let n = if n.len2() > rl(0.0) { n.norm() } else { V3::zero() };
+    // Through the middle, so an error in n counts little at every corner.
+    let w = n.dot(p.add(q).add(r)) / 3.0;
+    Tri { v: [a, b, c], next: [0, 0, 0], n, w, live: true, above: Vec::new() }
+}
+
+/// The triangles of the hull, grown from four far points by adding the farthest point outside
+/// a triangle and closing the hole of all triangles it sees. None if the points are flat.
+fn hull_tris(ps: &Vec<V3>, size: Real, eps: Real) -> Option<Vec<Tri>> {
+    let n = ps.len();
+    // Four far points.
+    let far = |f: &dyn Fn(V3) -> Real| {
+        let mut b = 0usize;
+        let mut d = f(ps[0]);
+        for i in 1..n {
+            let e = f(ps[i]);
+            if e > d {
+                d = e;
+                b = i;
+            }
+        }
+        (b, d)
+    };
+    let dir = vf(0.7431, 0.5721, 0.3472);
+    let (a, _) = far(&|p| p.dot(dir));
+    let (b, _) = far(&|p| p.sub(ps[a]).len2());
+    let e = ps[b].sub(ps[a]).norm();
+    let (c, d) = far(&|p| p.sub(ps[a]).cross(e).len2());
+    if d.sqrt() <= size * 1e-7 {
+        return None;
+    }
+    let up = ps[b].sub(ps[a]).cross(ps[c].sub(ps[a])).norm();
+    let (d, h) = far(&|p| p.sub(ps[a]).dot(up).abs());
+    if h <= size * 1e-7 {
+        return None;
+    }
+    let (a, b, c, d) = (a.u32(), b.u32(), c.u32(), d.u32());
+    let (b, c) = if ps[d as usize].sub(ps[a as usize]).dot(up) > rl(0.0) { (c, b) } else { (b, c) };
+    let mut ts = vec![tri_of(ps, a, b, c), tri_of(ps, a, d, b), tri_of(ps, b, d, c), tri_of(ps, c, d, a)];
+    ts[0].next = [1, 2, 3];
+    ts[1].next = [3, 2, 0];
+    ts[2].next = [1, 3, 0];
+    ts[3].next = [2, 1, 0];
+    let mut i = 0;
+    while i < n {
+        put_above(ps, &mut ts, 0, i.u32(), eps);
+        i += 1;
+    }
+    let mut mark: Vec<u32> = vec![0; 4];
+    let mut turn = 0u32;
+    let mut work: Vec<u32> = vec![0, 1, 2, 3];
+    while let Some(t) = work.pop() {
+        if !ts[t as usize].live || ts[t as usize].above.is_empty() {
+            continue;
+        }
+        let mut p = 0u32;
+        let mut high = rl(-1.0);
+        for i in &ts[t as usize].above {
+            let d = ts[t as usize].n.dot(ps[*i as usize]) - ts[t as usize].w;
+            if d > high {
+                high = d;
+                p = *i;
+            }
+        }
+        // Everything p sees, triangles in line with it included: they become part of new ones.
+        turn += 1;
+        let q = ps[p as usize];
+        let mut seen: Vec<u32> = vec![t];
+        mark[t as usize] = turn;
+        let mut k = 0;
+        while k < seen.len() {
+            for j in ts[seen[k] as usize].next {
+                if mark[j as usize] != turn && ts[j as usize].n.dot(q) - ts[j as usize].w > size * -1e-11 {
+                    mark[j as usize] = turn;
+                    seen.push(j);
+                }
+            }
+            k += 1;
+        }
+        // The edges round the hole, by their first corner.
+        let mut rim: Vec<(u32, u32, u32)> = Vec::new();
+        for s in &seen {
+            let s = &ts[*s as usize];
+            for e in 0..3usize {
+                if mark[s.next[e] as usize] != turn {
+                    rim.push((s.v[e], s.v[(e + 1) % 3], s.next[e]));
+                }
+            }
+        }
+        if rim.len() < 3 {
+            return None;
+        }
+        let mut by: Vec<u64> = Vec::with_capacity(rim.len());
+        for r in &rim {
+            by.push(r.0 as u64);
+        }
+        let ord = sort_order(&by);
+        let find = |v: u32| {
+            let (mut l, mut h) = (0usize, ord.len());
+            while l < h {
+                let m = (l + h) / 2;
+                if rim[ord[m]].0 < v {
+                    l = m + 1;
+                } else {
+                    h = m;
+                }
+            }
+            if l < ord.len() && rim[ord[l]].0 == v { Some(ord[l]) } else { None }
+        };
+        let base = ts.len();
+        let mut fresh: Vec<Tri> = Vec::with_capacity(rim.len());
+        for (i, r) in rim.iter().enumerate() {
+            let mut x = tri_of(ps, r.0, r.1, p);
+            // Across p to r.0 lies the triangle whose rim edge ends in r.0; it sets both links.
+            x.next = [r.2, (base + find(r.1)?).u32(), 0];
+            fresh.push(x);
+            let _ = i;
+        }
+        let mut hit = flags(rim.len(), false);
+        for i in 0..rim.len() {
+            let j = fresh[i].next[1] as usize - base;
+            if hit[j] {
+                return None;
+            }
+            hit[j] = true;
+            fresh[j].next[2] = (base + i).u32();
+        }
+        for (i, r) in rim.iter().enumerate() {
+            let o = &mut ts[r.2 as usize];
+            for e in 0..3usize {
+                if o.v[e] == r.1 && o.v[(e + 1) % 3] == r.0 {
+                    o.next[e] = (base + i).u32();
+                }
+            }
+        }
+        for x in fresh {
+            ts.push(x);
+            mark.push(0);
+        }
+        for s in &seen {
+            ts[*s as usize].live = false;
+            let left = std::mem::take(&mut ts[*s as usize].above);
+            for i in left {
+                if i != p {
+                    put_above(ps, &mut ts, base, i, eps);
+                }
+            }
+        }
+        for i in base..ts.len() {
+            work.push(i.u32());
+        }
+        if ts.len() > n * 40 + 1000 {
             return None;
         }
     }
-    // Only the corners in use.
+    // Only the triangles that are left, numbered anew.
+    let mut at: Vec<u32> = vec![0; ts.len()];
+    let mut k = 0u32;
+    for (i, t) in ts.iter().enumerate() {
+        if t.live {
+            at[i] = k;
+            k += 1;
+        }
+    }
+    let mut out: Vec<Tri> = Vec::with_capacity(k as usize);
+    for mut t in ts {
+        if t.live {
+            t.next = t.next.map(|j| at[j as usize]);
+            out.push(t);
+        }
+    }
+    Some(out)
+}
+
+/// Gives point `i` to the triangle from `from` on that it stands farthest above, if any.
+fn put_above(ps: &Vec<V3>, ts: &mut Vec<Tri>, from: usize, i: u32, eps: Real) {
+    let p = ps[i as usize];
+    let mut best = usize::MAX;
+    let mut high = eps;
+    let mut k = from;
+    while k < ts.len() {
+        let d = ts[k].n.dot(p) - ts[k].w;
+        if d > high {
+            high = d;
+            best = k;
+        }
+        k += 1;
+    }
+    if best != usize::MAX {
+        ts[best].above.push(i);
+    }
+}
+
+/// The triangles as a mesh in which those that lie in one plane are one polygon.
+fn flat_faces(ps: &Vec<V3>, ts: &Vec<Tri>, eps: Real) -> Mesh {
+    let n = ts.len();
+    let area = |t: &Tri| {
+        let (a, b, c) = ((*ps.at(t.v[0] as usize)), (*ps.at(t.v[1] as usize)), (*ps.at(t.v[2] as usize)));
+        b.sub(a).cross(c.sub(a)).len()
+    };
+    let mut ks: Vec<u64> = Vec::with_capacity(n);
+    for t in ts {
+        ks.push(fkey(-area(t)));
+    }
+    // From the largest triangle down, whose plane is the truest.
+    let mut group: Vec<u32> = vec![u32::MAX; n];
+    let mut count = 0u32;
+    for s in sort_order(&ks) {
+        if group[s] != u32::MAX {
+            continue;
+        }
+        group[s] = count;
+        let mut list = vec![s.u32()];
+        while let Some(t) = list.pop() {
+            for j in ts[t as usize].next {
+                let o = &ts[j as usize];
+                if group[j as usize] == u32::MAX && o.v.iter().all(|v| (ts[s].n.dot(ps[*v as usize]) - ts[s].w).abs() <= eps) {
+                    group[j as usize] = count;
+                    list.push(j);
+                }
+            }
+        }
+        count += 1;
+    }
+    // Corners where fewer than three faces meet lie on a straight edge.
+    let mut meets: Vec<Vec<u32>> = vec![Vec::new(); ps.len()];
+    let mut whole = Mesh::new();
+    whole.verts = ps.clone();
+    for (i, t) in ts.iter().enumerate() {
+        whole.faces.push(t.v.iter().cloned().collect());
+        for v in t.v {
+            if !meets[v as usize].contains(&group[i]) {
+                meets[v as usize].push(group[i]);
+            }
+        }
+    }
+    let mut rims: Vec<Vec<(u32, u32)>> = vec![Vec::new(); count as usize];
+    for (i, t) in ts.iter().enumerate() {
+        for e in 0..3usize {
+            if group[t.next[e] as usize] != group[i] {
+                rims[group[i] as usize].push((t.v[e], t.v[(e + 1) % 3]));
+            }
+        }
+    }
     let mut out = Mesh::new();
-    let mut at: Vec<u32> = vec![u32::MAX; ps.len()];
+    out.verts = ps.clone();
+    for r in &rims {
+        if r.len() < 3 {
+            return used_corners(&whole);
+        }
+        let mut f: Vec<u32> = Vec::with_capacity(r.len());
+        let mut at = r[0].0;
+        for _ in 0..r.len() {
+            if meets[at as usize].len() >= 3 {
+                f.push(at);
+            }
+            at = match r.iter().find(|e| e.0 == at) { Some(e) => e.1, None => return used_corners(&whole) };
+        }
+        if at != r[0].0 || f.len() < 3 {
+            return used_corners(&whole);
+        }
+        out.faces.push(f);
+    }
+    let out = used_corners(&out);
+    if is_watertight(&out) && (out.volume() - whole.volume()).abs() <= whole.volume() * 1e-9 { out } else { used_corners(&whole) }
+}
+
+/// The mesh without the corners no face uses.
+fn used_corners(m: &Mesh) -> Mesh {
+    let mut out = Mesh::new();
+    let mut at: Vec<u32> = vec![u32::MAX; m.verts.len()];
     for f in &m.faces {
         let mut nf = Vec::with_capacity(f.len());
         for i in f {
             if (*at.at(*i as usize)) == u32::MAX {
-                (*at.at_mut(*i as usize)) = out.add_vert((*ps.at(*i as usize)));
+                (*at.at_mut(*i as usize)) = out.add_vert((*m.verts.at(*i as usize)));
             }
             nf.push((*at.at(*i as usize)));
         }
         out.faces.push(nf);
     }
-    if !is_watertight(&out) {
-        crate::csg::cleanup(&mut out);
-    }
-    if is_watertight(&out) && out.volume() > rl(0.0) { Some(out) } else { None }
-}
-
-/// Area-weighted normal of a polygon.
-fn newell(v: &Vec<V3>) -> V3 {
-    let mut n = V3::zero();
-    let mut i = 1;
-    while i.plus(1) < v.len() {
-        n = n.add((*v.at(i)).sub((*v.at(0))).cross((*v.at(i.plus(1))).sub((*v.at(0)))));
-        i = i.plus(1);
-    }
-    n.norm()
-}
-
-/// The plane through `a` along `e` that has every point behind it, turned from the one with
-/// normal `n`, and the point it meets.
-fn turn_plane(ps: &Vec<V3>, a: V3, e: V3, n: V3, eps: Real) -> Option<(V3, V3)> {
-    let into = n.cross(e).norm();
-    let mut best: Option<(Real, Real, V3, V3)> = None;
-    for p in ps {
-        let d = p.sub(a);
-        let (x, y) = (-d.dot(into), -d.dot(n));
-        let r = (x * x + y * y).sqrt();
-        if r <= eps * 10.0 {
-            continue;
-        }
-        // Of points in (nearly) the same direction the farthest gives the truest plane.
-        let ang = y.atan2(x);
-        let better = match &best {
-            None => true,
-            Some(b) => ang < b.0 - 1e-9 || (ang < b.0 + 1e-9 && r > b.1),
-        };
-        if better && ang > rl(-0.5) {
-            best = Some((ang, r, n.mul(x / r).sub(into.mul(y / r)), *p));
-        }
-    }
-    best.map(|b| (b.2.norm(), b.3))
-}
-
-/// The points on the plane through `a` with normal `n`, as its convex outline, counter-clockwise
-/// seen from outside.
-fn plane_face(ps: &Vec<V3>, a: V3, n: V3, eps: Real) -> Vec<u32> {
-    // Turned by an odd angle: points of a square or a grid then never tie along u.
-    let (p, q) = (perp(n), n.cross(perp(n)));
-    let u = p.mul(rl(0.7431)).add(q.mul(rl(0.6692))).norm();
-    let v = n.cross(u);
-    let mut on: Vec<(Real, Real, u32)> = Vec::new();
-    let mut i = 0;
-    while i < ps.len() {
-        let d = ps[i].sub(a);
-        if d.dot(n).abs() <= eps * 4.0 {
-            on.push((d.dot(u), d.dot(v), i.u32()));
-        }
-        i += 1;
-    }
-    let mut ks: Vec<u64> = Vec::with_capacity(on.len());
-    for p in &on {
-        ks.push(fkey(p.0));
-    }
-    let ord = sort_order(&ks);
-    // Two passes along u: the lower side, then the upper one back.
-    let mut out: Vec<(Real, Real, u32)> = Vec::new();
-    for back in [false, true] {
-        let base = out.len();
-        let mut j = 0;
-        while j < ord.len() {
-            let p = (*on.at((*ord.at(if back { ord.len() - 1 - j } else { j }))));
-            while out.len() >= base + 2 {
-                let (q, r) = (out[out.len() - 1], out[out.len() - 2]);
-                let side = (q.0 - r.0) * (p.1 - r.1) - (q.1 - r.1) * (p.0 - r.0);
-                let long = ((p.0 - r.0) * (p.0 - r.0) + (p.1 - r.1) * (p.1 - r.1)).sqrt();
-                if side > long * eps * 2.0 {
-                    break;
-                }
-                out.pop();
-            }
-            out.push(p);
-            j += 1;
-        }
-        out.pop();
-    }
-    out.iter().map(|p| p.2).collect()
+    out
 }
 
 /// Erosion of a convex solid by t (exact): intersect its face planes moved
@@ -1126,6 +1321,7 @@ pub fn subsurf(m: &Mesh, levels: usize) -> Mesh {
         cur = catmull_clark(&cur);
         l += 1;
     }
+    cur.near = m.near;
     cur
 }
 

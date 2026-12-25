@@ -1009,6 +1009,74 @@ pub fn loft(rings: &Vec<Vec<V3>>) -> Mesh {
     m
 }
 
+/// Area vector of a closed outline.
+fn outline_area(r: &Vec<V3>) -> V3 {
+    let mut n = V3::zero();
+    let mut i = 1;
+    while i + 1 < r.len() {
+        n = n.add(r[i].sub(r[0]).cross(r[i + 1].sub(r[0])));
+        i += 1;
+    }
+    n
+}
+
+/// Why these outlines would give a surface that runs through itself, if they would: an outline
+/// that crosses itself, or two neighbours that run in opposite directions or whose sides cross
+/// on the way from one to the other.
+pub fn loft_fault(rings: &Vec<Vec<V3>>) -> Option<String> {
+    let turn = |a: (Real, Real), b: (Real, Real), c: (Real, Real)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    // Whether the outline crosses itself, seen along `n`.
+    let crosses = |r: &Vec<V3>, n: V3| {
+        let u = perp(n);
+        let v = n.cross(u);
+        let q: Vec<(Real, Real)> = r.iter().map(|p| (p.dot(u), p.dot(v))).collect();
+        let k = q.len();
+        for i in 0..k {
+            let (a, b) = (q[i], q[(i + 1) % k]);
+            for j in i + 2..k {
+                if (j + 1) % k == i {
+                    continue;
+                }
+                let (c, d) = (q[j], q[(j + 1) % k]);
+                if turn(a, b, c) * turn(a, b, d) < rl(0.0) && turn(c, d, a) * turn(c, d, b) < rl(0.0) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for (i, r) in rings.iter().enumerate() {
+        let n = outline_area(r);
+        let (mut lo, mut hi) = (r[0], r[0]);
+        for p in r {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let size = hi.sub(lo).len();
+        // Outlines of thousands of points are taken as they are; checking them would take long.
+        if n.len() <= size * size * 1e-12 {
+            return Some(cat!("outline ", i + 1, " has no area, or crosses itself"));
+        }
+        if r.len() <= 4000 && crosses(r, n.norm()) {
+            return Some(cat!("outline ", i + 1, " crosses itself"));
+        }
+        if i > 0 {
+            if n.dot(outline_area(&rings[i - 1])) <= rl(0.0) {
+                return Some(cat!("outlines ", i, " and ", i + 1, " run in opposite directions; give all of them the same way round"));
+            }
+            for k in 1..8usize {
+                let t = rl(k.f64() / 8.0);
+                let mid: Vec<V3> = r.iter().zip(rings[i - 1].iter()).map(|(p, q)| q.add(p.sub(*q).mul(t))).collect();
+                let m = outline_area(&mid);
+                if m.dot(n) <= rl(0.0) || (r.len() <= 1000 && crosses(&mid, m.norm())) {
+                    return Some(cat!("the sides between outlines ", i, " and ", i + 1, " cross each other; start both at the same corner, or put an outline between them"));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Circular tube along a polyline path.
 pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
     let mut m = Mesh::new();

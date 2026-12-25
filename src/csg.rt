@@ -822,12 +822,13 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
         }
         // Edges far shorter than any the solids have: planes or corners that were meant to be
         // one missed each other. The solid would be closed, but the slivers spoil later cuts.
-        let tiny = tiny_edges(r, near);
-        if whole && (!search || tiny <= tiny_edges(a, near).plus(tiny_edges(b, near))) {
+        let few = |near: Real| tiny_edges(r, near) <= tiny_edges(a, near).plus(tiny_edges(b, near));
+        if whole && (!search || few(near)) {
             return local.unwrap();
         }
         if search {
             if op == Op::Intersect {
+                // Takes nothing away, however small.
                 if let Some(q) = crate::ops::meet_convex(a, b) {
                     // Two solids that only touch share no volume, just a flat leftover.
                     if is_watertight(&q) && q.volume() > q.area() * near * 0.1 {
@@ -835,18 +836,29 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
                     }
                 }
             }
-            if let Some(c) = snapped(b, a, near, !whole) {
-                let ok = |m: &Mesh| tiny_edges(m, near) < tiny || !whole;
-                let v = r.volume();
-                for t in [false, true] {
-                    let m = if t { boolean_local(&tri_copy(a), &tri_copy(&c), op, mend, rl(0.0)) } else { boolean_local(a, &c, op, mend, rl(0.0)) };
-                    if let Some(m) = m {
-                        if let Some(q) = close_cracks(&m, size, v) {
-                            if ok(&q) {
-                                return joined(q, near);
+            // In a closed solid only what rounded numbers can leave counts: more may be a detail.
+            let fine = fmax(size * ROUNDED, fmin(near, rl(5e-6)));
+            if whole && few(fine) {
+                return local.unwrap();
+            }
+            let near = if whole { fine } else { near };
+            let tiny = tiny_edges(r, near);
+            let v = r.volume();
+            for near in [near, fine] {
+                if let Some((c, d)) = snapped(b, a, near, !whole) {
+                    for t in [false, true] {
+                        let m = if t { boolean_local(&tri_copy(a), &tri_copy(&c), op, mend, rl(0.0)) } else { boolean_local(a, &c, op, mend, rl(0.0)) };
+                        if let Some(m) = m {
+                            if let Some((q, e)) = close_cracks(&m, size, v) {
+                                if !whole || tiny_edges(&q, near) < tiny {
+                                    return joined(q, fmax(d, e), size);
+                                }
                             }
                         }
                     }
+                }
+                if whole {
+                    break;
                 }
             }
         }
@@ -876,8 +888,8 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
     if mend {
         for m in [&local, &cut] {
             if let Some(m) = m {
-                if let Some(r) = close_cracks(m, size, m.volume()) {
-                    return r;
+                if let Some((r, e)) = close_cracks(m, size, m.volume()) {
+                    return joined(r, e, size);
                 }
             }
         }
@@ -898,8 +910,8 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
         let close = size * k;
         for (x, y) in [(a, b), (&ta, &tb)] {
             if let Some(m) = boolean_local(x, y, op, mend, close) {
-                if let Some(r) = close_cracks(&m, size, volume) {
-                    return joined(r, close);
+                if let Some((r, e)) = close_cracks(&m, size, volume) {
+                    return joined(r, fmax(close, e), size);
                 }
             }
         }
@@ -910,8 +922,8 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
         for (x, y, z) in [(0.61, -0.47, 0.83), (-0.61, 0.47, -0.83), (0.83, 0.61, -0.47), (-0.47, -0.83, 0.61)] {
             let c = b.transformed(&Mat::translate(v3(d * x, d * y, d * z)));
             if let Some(m) = boolean_local(a, &c, op, mend, rl(0.0)) {
-                if let Some(r) = close_cracks(&m, size, volume) {
-                    return joined(r, d);
+                if let Some((r, e)) = close_cracks(&m, size, volume) {
+                    return joined(r, fmax(d, e), size);
                 }
             }
         }
@@ -922,8 +934,12 @@ fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh 
     best
 }
 
-/// How far apart, for a solid of size 1, corners and planes meant to be one may lie.
+/// How far apart, for a solid of size 1, corners and planes meant to be one may lie when a cut
+/// leaves the solid open.
 const SNAP: Real = rl(3e-5);
+/// And when it is closed as it is: about what numbers with six decimals miss each other by, which
+/// for parts under a metre is at least five thousandths of a millimetre (but never over SNAP).
+const ROUNDED: Real = rl(5e-6);
 
 /// Edges shorter than `near`.
 #[inline(never)]
@@ -944,8 +960,9 @@ fn tiny_edges(m: &Mesh, near: Real) -> usize {
 
 /// `b` with its corners laid exactly on the corners, edges and planes of `a` they miss by less
 /// than `near`. None if there are none, or if `b` has details that small itself; with `loose`
-/// those are given up.
-fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<Mesh> {
+/// those are given up. Also gives the farthest any corner moved.
+fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<(Mesh, Real)> {
+    let mut most = rl(0.0);
     let n = b.verts.len();
     let mut out = b.clone();
     let mut moved = flags(n, false);
@@ -993,6 +1010,7 @@ fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<Mesh> {
             (*fixed.at_mut(i)) = true;
             if d > rl(0.0) {
                 (*out.verts.at_mut(i)) = (*a.verts.at(id as usize));
+                most = fmax(most, d);
                 (*moved.at_mut(i)) = true;
                 any = true;
             }
@@ -1040,6 +1058,7 @@ fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<Mesh> {
             }
             let d = p.sub(p0).len();
             if d > near * 1e-6 && d <= near * 2.0 {
+                most = fmax(most, d);
                 (*out.verts.at_mut(i)) = p;
                 (*moved.at_mut(i)) = true;
                 any = true;
@@ -1078,12 +1097,15 @@ fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<Mesh> {
         weld(&mut out, near * 1e-6);
         drop_flaps(&mut out);
     }
-    Some(out)
+    Some((out, most))
 }
 
 /// The mesh, noting that faces up to `within` apart were taken as touching.
 #[inline(never)]
-fn joined(mut m: Mesh, within: Real) -> Mesh {
+fn joined(mut m: Mesh, within: Real, size: Real) -> Mesh {
+    if within <= size * 1e-8 {
+        return m; // The rounding of numbers with all their digits.
+    }
     m.near = Near { joined: 1, within, ..Near::none() };
     m
 }
@@ -1135,8 +1157,8 @@ fn open_verts(m: &Mesh) -> Vec<bool> {
 
 /// The mesh made closed by splitting surfaces that only touch, or else by joining the ends of
 /// its open edges with each other, a little farther apart each time. None if that does not
-/// close it, or moves its volume away from `volume`.
-fn close_cracks(m: &Mesh, size: Real, volume: Real) -> Option<Mesh> {
+/// close it, or moves its volume away from `volume`. Also gives how far apart the joined ends were.
+fn close_cracks(m: &Mesh, size: Real, volume: Real) -> Option<(Mesh, Real)> {
     if m.faces.is_empty() {
         return None;
     }
@@ -1154,7 +1176,7 @@ fn close_cracks(m: &Mesh, size: Real, volume: Real) -> Option<Mesh> {
             split_nonmanifold(&mut c);
         }
         if is_watertight(&c) && (c.volume() - volume).abs() <= slack(fmax(e, size * 1e-6)) {
-            return Some(c);
+            return Some((c, e));
         }
     }
     None

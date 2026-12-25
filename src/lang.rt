@@ -1207,16 +1207,18 @@ fn hull_points(v: &Value, pts: &mut Vec<V3>, look: &mut Option<Mesh>) -> Result<
                 *look = Some((**m).clone());
             }
         }
-        Value::List(xs) => {
-            if let Some(p) = to_pts3(v) {
-                pts.extend(p);
-            } else {
-                for x in xs {
-                    hull_points(x, pts, look)?;
-                }
+        // Three numbers are one point.
+        Value::List(xs) if xs.len() == 3 && xs.iter().all(|x| matches!(x, Value::Num(_))) => {
+            if let Some(p) = to_v3(v) {
+                pts.push(p);
             }
         }
-        _ => return Err(st("hull: give parts or lists of points (x,y,z)")),
+        Value::List(xs) => {
+            for x in xs {
+                hull_points(x, pts, look)?;
+            }
+        }
+        _ => return Err(st("hull: give parts, points (x,y,z) or lists of them")),
     }
     Ok(())
 }
@@ -1583,7 +1585,7 @@ impl Interp {
                         }
                         let near = std::mem::replace(&mut mm.near, Near::none());
                         if near.joined > 0 {
-                            self.scene.log.push(cat!(name, ": ", near.joined, if near.joined == 1 { " cut" } else { " cuts" }, " met faces or corners that almost touch and took them as one (up to ", Small(near.within), " apart)"));
+                            self.scene.log.push(cat!(name, ": ", near.joined, if near.joined == 1 { " cut" } else { " cuts" }, " met faces or corners that almost touch and took them as one (up to ", Small(near.within), " apart; a step or gap that small is gone)"));
                         }
                         if near.open {
                             self.scene.log.push(open_note(name, &near));
@@ -2958,16 +2960,29 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
                     rings.push(to_pts3(x).ok_or_else(|| st(e))?);
                 }
             }
-            if let Some(Value::List(zs)) = a.get(1, "z") {
+            if let Some(z) = a.get(1, "z") {
+                let Value::List(zs) = z else { return Err(st("loft: z must be a list with one height for each outline")) };
                 if zs.len() != rings.len() {
                     return Err(cat!("loft: ", rings.len(), " outlines need as many heights in z, not ", zs.len()));
                 }
+                let mut hs: Vec<Real> = Vec::new();
+                for z in zs {
+                    match z {
+                        Value::Num(z) => hs.push(*z),
+                        _ => return Err(st("loft: z must hold numbers only")),
+                    }
+                }
+                let mut i = 1;
+                while i < hs.len() {
+                    if (hs[i] - hs[i - 1]) * (hs[1] - hs[0]) <= rl(0.0) {
+                        return Err(cat!("loft: the heights in z must keep rising (or keep falling); ", hs[i - 1], " is followed by ", hs[i]));
+                    }
+                    i += 1;
+                }
                 let mut i = 0;
-                while i < zs.len() {
-                    if let Value::Num(z) = &zs[i] {
-                        for p in (*rings.at_mut(i)).iter_mut() {
-                            p.z = *z;
-                        }
+                while i < hs.len() {
+                    for p in (*rings.at_mut(i)).iter_mut() {
+                        p.z = hs[i];
                     }
                     i += 1;
                 }
@@ -2977,6 +2992,9 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             }
             if let Some(r) = rings.iter().find(|r| r.len() != rings[0].len()) {
                 return Err(cat!("loft: every outline needs the same number of points; these have ", rings[0].len(), " and ", r.len()));
+            }
+            if let Some(why) = loft_fault(&rings) {
+                return Err(cat!("loft: ", why));
             }
             let m = loft(&rings);
             if m.volume() <= rl(0.0) || !report(&m).watertight {
@@ -3121,4 +3139,5 @@ Animation: render(frames=1, fps=30) runs the script once a frame with t (seconds
 Files: eval --out writes only the last part of the script; add --scene for all of them, as bob codex does
 CLI: bob codex [--solid] [options] [script|-] exports the whole scene and prints one JSON result. --solid requires one closed shell per named part.
  bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--no-reuse] [script|-]
- bob render --out f.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] script   bob inspect f.stl|f.obj   bob spec   bob version"#;
+ bob render --out f.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] script   bob inspect f.stl|f.obj   bob spec   bob version
+ Each part may take 120 s and the program 3072 MB: --part-seconds N and --part-memory MB change that (0 = no limit)"#;

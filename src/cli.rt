@@ -232,6 +232,17 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
     put_file(path, data, false)
 }
 
+/// What the log says about where the part `name` is open, to follow an error; "" if nothing.
+fn why_open(it: &Interp, name: &str) -> String {
+    let lead = cat!(name, ": NOT CLOSED ");
+    for l in &it.scene.log {
+        if l.as_str().starts_with(lead.as_str()) {
+            return cat!(". ", l);
+        }
+    }
+    String::new()
+}
+
 /// Evaluates the script as frame `f` of `n` at `fps` frames a second, with the command line's
 /// size and samples.
 #[inline(never)]
@@ -253,7 +264,7 @@ fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize)
             if !r.watertight || r.shells != 1 || !r.volume.is_finite() || r.volume <= rl(0.0) {
                 return Err(cat!(name, " needs one closed solid: components=", r.shells,
                     ", boundary_edges=", r.boundary_edges, ", non_manifold_edges=", r.nonmanifold_edges,
-                    ", volume=", r.volume));
+                    ", volume=", r.volume, why_open(it, name)));
             }
         }
     }

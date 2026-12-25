@@ -126,9 +126,12 @@ class NearTests(unittest.TestCase):
                 self.assertGreaterEqual(len(closed), 38)
                 for g, p in closed:
                     self.assertAlmostEqual(p["volume"] / g.volume(), 1, delta=off)
-                for p in parts:
+                for g, p in zip(guards, parts):
                     if not p["watertight"]:
                         self.assertTrue(any("guard: NOT CLOSED near" in l for l in p["log"]), p["log"])
+                        # The same words come with the refusal when closed solids are asked for.
+                        r = subprocess.run([BOB, "codex", "--solid", "-"], text=True, input=g.script(digits, ""), capture_output=True, timeout=90)
+                        self.assertIn("guard: NOT CLOSED near", json.loads(r.stdout)["error"])
 
     def test_rounding_ends(self):
         start = time.time()
@@ -211,11 +214,57 @@ class SolidTests(unittest.TestCase):
         p = self.part(f"a = hull([{','.join(map(repr, pts))}])\n")
         self.assertEqual((p["verts"], p["genus"]), (300, 0))
 
+    def test_hull_of_rounded_points(self):
+        # Points that miss a common plane by the rounding of their numbers.
+        for digits in (4, 6, 7, 8, 9, 12):
+            for seed in range(8):
+                rng = random.Random(seed)
+                a, b = rng.uniform(0, 6), rng.uniform(0, 6)
+                pts = []
+                for i in range(24):
+                    for z in (0, 1):
+                        x, y = math.cos(i * math.pi / 12), math.sin(i * math.pi / 12)
+                        x, y = x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)
+                        y, w = y * math.cos(b) - z * math.sin(b), y * math.sin(b) + z * math.cos(b)
+                        pts.append((round(x, digits), round(y, digits), round(w, digits)))
+                with self.subTest(digits=digits, seed=seed):
+                    p = self.part(f"a = hull([{','.join(map(repr, pts))}])\n")
+                    self.assertEqual((p["verts"], p["genus"]), (48, 0))
+                    self.assertAlmostEqual(p["volume"], 12 * math.sin(math.pi / 12), delta=4 * 10**-digits)
+        self.assertAlmostEqual(self.part("a = hull(box(1,1,1), box(1,1,1.0000001,at=(3,0,0)))\n")["volume"], 4, places=6)
+        # One bare point.
+        self.assertAlmostEqual(self.part("a = hull(box(1,1,1), (0,0,2))\n")["volume"], 1.5, places=9)
+
+    def test_large_hull(self):
+        start = time.time()
+        self.assertEqual(self.part("a = hull(sphere(1,segs=140,rings=142))\n")["genus"], 0)
+        self.assertLess(time.time() - start, 10)
+
+    def test_small_details_stay(self):
+        for source, volume in (("box(20,.3,3) - box(15,.3,.02,at=(0,.2996,0))", 17.99988),
+                               ("box(100,20,40) - box(60,1,20,at=(0,-10.499,10))", 79998.8),
+                               ("box(1,1,1) - box(.1,.1,.1,at=(0,0,.549961))", 1 - .00000039)):
+            r = bob(f"a = {source}\n")
+            self.assertAlmostEqual(r["parts"]["a"]["volume"] / volume, 1, places=9)
+            self.assertEqual(r["log"], [])
+
+    def test_exact_numbers_give_no_message(self):
+        r = bob("a = ((polygon(6,.5,1.5)|move(.5,-.25,.25))-box(.75,1.5,1.5,at=(0,.25,-.25)))|mirror(x)\n")
+        self.assertEqual(r["log"], [])
+
     def test_messages(self):
-        for source, text in (("a = loft([[(0,0),(1,0),(1,1)],[(0,0),(1,0)]], z=[0,1])", "same number of points"),
+        square = "[(0,0),(1,0),(1,1),(0,1)]"
+        for source, text in (
+                             (f"a = loft([{square},[(0,0),(0,1),(1,1),(1,0)]], z=[0,1])", "opposite directions"),
+                             (f"a = loft([{square},[(1,1),(0,1),(0,0),(1,0)]], z=[0,1])", "sides between outlines 1 and 2 cross"),
+                             ("a = loft([[(0,0),(1,1),(1,0),(0,1.5)],[(0,0),(1,1),(1,0),(0,1.5)]], z=[0,1])", "outline 1 crosses itself"),
+                             (f"a = loft([{square},{square},{square}], z=[0,2,1])", "must keep rising"),
+                             (f"a = loft([{square},{square}], z=[0,box(1,1,1)])", "numbers only"),
+                             (f"a = loft([{square},{square}], z=1)", "must be a list"),
+                             ("a = loft([[(0,0),(1,0),(1,1)],[(0,0),(1,0)]], z=[0,1])", "same number of points"),
                              ("a = loft([[(0,0),(1,0),(1,1)],[(0,0),(1,0),(1,1)]], z=[0])", "as many heights"),
                              ("a = hull([(0,0,0),(1,0,0),(1,1,0),(0,1,0)])", "one plane"),
-                             ("a = hull(3)", "parts or lists of points")):
+                             ("a = hull(3)", "parts, points (x,y,z)")):
             self.assertIn(text, bob(source)["error"])
 
 
