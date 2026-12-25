@@ -219,20 +219,46 @@ pub struct Mesh {
     pub smooth: Real,
     /// After bend(): each vertex in the part's own coordinates, as it was before. Otherwise empty.
     pub rest: Vec<V3>,
+    pub near: Near,
+}
+
+/// What cutting and joining met in faces that almost touch, for the message about this part.
+#[derive(Drop, Debug, Clone, Copy)]
+pub struct Near {
+    /// Cuts that took faces up to `within` apart as touching, because the solid would be open otherwise.
+    pub joined: usize,
+    pub within: Real,
+    /// The first cut that left closed solids open: a point there, and how far apart two faces
+    /// are at that point (0 if none are nearly touching).
+    pub open: bool,
+    pub at: V3,
+    pub gap: Real,
+}
+
+impl Near {
+    pub fn none() -> Near {
+        Near { joined: 0, within: rl(0.0), open: false, at: V3::zero(), gap: rl(0.0) }
+    }
+    /// Both records as one; an open cut of `self` came first.
+    #[inline(never)]
+    pub fn with(self, o: Near) -> Near {
+        let first = if self.open || !o.open { self } else { o };
+        Near { joined: self.joined.plus(o.joined), within: fmax(self.within, o.within), ..first }
+    }
 }
 
 impl Clone for Mesh {
     /// Field by field and out of line: a derived clone is inlined at every use.
     #[inline(never)]
     fn clone(&self) -> Mesh {
-        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: self.mat.clone(), smooth: self.smooth, rest: self.rest.clone() }
+        Mesh { verts: self.verts.clone(), faces: self.faces.clone(), mat: self.mat.clone(), smooth: self.smooth, rest: self.rest.clone(), near: self.near }
     }
 }
 
 impl Mesh {
     #[inline(never)]
     pub fn new() -> Mesh {
-        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Material::default_mat(), smooth: rl(0.0), rest: Vec::new() }
+        Mesh { verts: Vec::new(), faces: Vec::new(), mat: Material::default_mat(), smooth: rl(0.0), rest: Vec::new(), near: Near::none() }
     }
 
     #[inline(never)]
@@ -302,7 +328,7 @@ impl Mesh {
     pub fn bend(&self, path: &Vec<V3>, turns: &Vec<V3>, blend: Real) -> Mesh {
         // On triangles, so a bent face stays flat and no vertex is added later.
         let (vs, ts) = self.tri_mesh();
-        let mut out = Mesh { verts: vs, faces: ts.iter().map(|t| vec![t[0], t[1], t[2]]).collect(), mat: self.mat.clone(), smooth: self.smooth, rest: Vec::new() };
+        let mut out = Mesh { verts: vs, faces: ts.iter().map(|t| vec![t[0], t[1], t[2]]).collect(), mat: self.mat.clone(), smooth: self.smooth, rest: Vec::new(), near: self.near };
         let own = if self.rest.len() == self.verts.len() && self.rest.len() == out.verts.len() {
             self.rest.clone()
         } else {
@@ -340,6 +366,7 @@ impl Mesh {
             self.verts[i] = m.point(self.verts[i]);
             i += 1;
         }
+        self.near.at = m.point(self.near.at);
         if m.det() < rl(0.0) {
             for f in self.faces.iter_mut() {
                 f.reverse();
@@ -938,6 +965,50 @@ pub fn extrude2d(pts: &Vec<(Real, Real)>, z0: Real, z1: Real) -> Mesh {
     m
 }
 
+/// A solid through outlines of equally many points, corner to corner, with the first and last
+/// as its ends. Sides that are not flat become two triangles, split along the shorter diagonal.
+pub fn loft(rings: &Vec<Vec<V3>>) -> Mesh {
+    let mut m = Mesh::new();
+    let n = rings.at(0).len();
+    for r in rings {
+        for p in r {
+            m.add_vert(*p);
+        }
+    }
+    let mut k = 0;
+    while k.plus(1) < rings.len() {
+        let mut i = 0;
+        while i < n {
+            let j = (i + 1) % n;
+            let ids = [k * n + i, k * n + j, (k + 1) * n + j, (k + 1) * n + i];
+            let [a, b, c, d] = ids.map(|x| m.verts[x]);
+            let [ia, ib, ic, id] = ids.map(|x| x.u32());
+            let off = b.sub(a).cross(d.sub(a)).dot(c.sub(a)).abs();
+            let size = c.sub(a).len() + d.sub(b).len();
+            if off <= size * size * size * 1e-12 {
+                m.faces.push(vec![ia, ib, ic, id]);
+            } else if c.sub(a).len() <= d.sub(b).len() {
+                m.faces.push(vec![ia, ib, ic]);
+                m.faces.push(vec![ia, ic, id]);
+            } else {
+                m.faces.push(vec![ia, ib, id]);
+                m.faces.push(vec![ib, ic, id]);
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    let last = (rings.len() - 1) * n;
+    m.faces.push((0..n).map(|i| (n - 1 - i).u32()).collect());
+    m.faces.push((0..n).map(|i| (last + i).u32()).collect());
+    if m.volume() < rl(0.0) {
+        for f in m.faces.iter_mut() {
+            f.reverse();
+        }
+    }
+    m
+}
+
 /// Circular tube along a polyline path.
 pub fn tube(path_in: &Vec<V3>, r: Real, segs: usize, closed: bool) -> Mesh {
     let mut m = Mesh::new();
@@ -1121,6 +1192,11 @@ pub fn drop_spikes(nf: &mut Vec<u32>) {
 
 /// Merge coincident vertices (within eps) and drop degenerate faces.
 pub fn weld(m: &mut Mesh, eps: Real) {
+    weld_some(m, eps, None);
+}
+
+/// weld, of the vertices marked in `only` alone.
+pub fn weld_some(m: &mut Mesh, eps: Real, only: Option<&Vec<bool>>) {
     let n = m.verts.len();
     let mut grid = PGrid::with_capacity(eps * 4.0, n);
     let mut remap: Vec<u32> = vec![u32::MAX; n];
@@ -1128,6 +1204,14 @@ pub fn weld(m: &mut Mesh, eps: Real) {
     let mut i = 0;
     while i < n {
         let p = m.verts[i];
+        if let Some(o) = only {
+            if !(*o.at(i)) {
+                (*remap.at_mut(i)) = newv.len().u32();
+                newv.push(p);
+                i += 1;
+                continue;
+            }
+        }
         let (x0, y0, z0) = grid.key(p.sub(V3::splat(eps)));
         let (x1, y1, z1) = grid.key(p.add(V3::splat(eps)));
         let mut found = u32::MAX;

@@ -31,6 +31,10 @@ PIPE
 
 `bob codex` exports every named part. Prefix intermediates with `_` to keep them private. The command writes a single JSON record with `ok`, part statistics and output paths. Argument, script and file errors return a nonzero status and an `error` field. Add `--solid` to check for one watertight shell with finite positive volume per named part before mesh export and on each rendered frame. Check contact and clearance between parts separately. Multi-frame renders may leave earlier frames if a later frame fails.
 
+Each named part may take 120 seconds and the program 3072 MB of memory. Past that `bob` stops with the part's name (`"stopped": true` in the JSON). `--part-seconds N` and `--part-memory MB` change the limits; 0 turns one off.
+
+Numbers that are meant to be equal need all their digits. Faces or corners that miss each other by a few millionths of the part's size are taken as touching when the cut would otherwise be open or full of slivers, and `log` says so. If a part still comes out open, `log` gives the place and the distance between the faces there.
+
 ### Save editable scenes
 
 With Blender installed, the [importer](tools/blender/README.md) can write a new scene from a script or an exported GLB. It preserves named parts and rebuilds editable shader nodes. Run this from the checkout with a new destination path.

@@ -62,9 +62,10 @@ const FRONT: u8 = 1;
 const BACK: u8 = 2;
 const SPANNING: u8 = 3;
 
-/// Splits `p` by the plane, pushing pieces into the four lists.
+/// Splits `p` by the plane, pushing pieces into the four lists. Points within `tol` lie on it.
 fn split(
     pl: &Plane,
+    tol: Real,
     p: Poly,
     cof: &mut Vec<Poly>,
     cob: &mut Vec<Poly>,
@@ -77,9 +78,9 @@ fn split(
     let mut i = 0;
     while i < k {
         let t = pl.n.dot(p.v[i]) - pl.w;
-        let ty = if t < -EPS {
+        let ty = if t < -tol {
             BACK
-        } else if t > EPS {
+        } else if t > tol {
             FRONT
         } else {
             COPLANAR
@@ -236,7 +237,7 @@ impl Bsp {
                 let pl = (*self.nodes.at(id)).plane.as_ref().unwrap();
                 let pl = Plane { n: pl.n, w: pl.w };
                 for p in ps {
-                    split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk);
+                    split(&pl, EPS, p, &mut cof, &mut cob, &mut fr, &mut bk);
                 }
             }
             for p in cof {
@@ -315,7 +316,7 @@ impl Bsp {
                     }
                     continue;
                 }
-                split(&pl, p, &mut cof, &mut cob, &mut fr, &mut bk);
+                split(&pl, EPS, p, &mut cof, &mut cob, &mut fr, &mut bk);
             }
             for p in cof {
                 fr.push(p);
@@ -400,10 +401,9 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
     out
 }
 
-/// Joins polygons into a mesh. `mend` also drops flaps and, if the result is still open, tries
-/// again without touching edges whose two faces already match: threading a vertex into those
-/// can open slivers about as thin as the weld distance.
-fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, mend: bool) -> Mesh {
+/// The polygons as faces, each with vertices of its own.
+#[inline(never)]
+fn polys_mesh(polys: Vec<Poly>, mat: &Material, smooth: Real) -> Mesh {
     let mut m = Mesh::new();
     m.mat = mat.clone();
     m.smooth = smooth;
@@ -414,6 +414,14 @@ fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, mend: bool) -> Mes
         }
         m.faces.push(f);
     }
+    m
+}
+
+/// Joins polygons into a mesh. `mend` also drops flaps and, if the result is still open, tries
+/// again without touching edges whose two faces already match: threading a vertex into those
+/// can open slivers about as thin as the weld distance.
+fn from_polys(polys: Vec<Poly>, mat: &Material, smooth: Real, mend: bool) -> Mesh {
+    let mut m = polys_mesh(polys, mat, smooth);
     if !mend {
         cleanup(&mut m);
         return m;
@@ -769,7 +777,15 @@ fn flip_all(ps: Vec<Poly>) -> Vec<Poly> {
 }
 
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
-    let mut r = boolean_checked(a, b, op, true);
+    let mut r = boolean_checked(a, b, op, true, true);
+    split_nonmanifold(&mut r);
+    r
+}
+
+/// The boolean without the search for faces that almost touch, for a caller that tries other
+/// cuts itself when this one leaves the solid open.
+pub fn boolean_once(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
+    let mut r = boolean_checked(a, b, op, true, false);
     split_nonmanifold(&mut r);
     r
 }
@@ -777,37 +793,417 @@ pub fn boolean(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
 /// The boolean without mending (see from_polys), for a caller that wants to see an open result:
 /// mending could close the folds of a surface that runs through itself.
 pub fn boolean_plain(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
-    let mut r = boolean_checked(a, b, op, false);
+    let mut r = boolean_checked(a, b, op, false, false);
     split_nonmanifold(&mut r);
     r
 }
 
 /// Local exact boolean first; falls back to the BSP boolean if the local
-/// result of two closed inputs is not closed.
-fn boolean_checked(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Mesh {
+/// result of two closed inputs is not closed. With `mend`, small cracks are then closed where
+/// they are, and with `search` faces that almost touch are taken as touching.
+fn boolean_checked(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh {
+    let kept = a.near.with(b.near);
+    let mut r = boolean_mended(a, b, op, mend, search);
+    r.near = kept.with(r.near);
+    r
+}
+
+fn boolean_mended(a: &Mesh, b: &Mesh, op: Op, mend: bool, search: bool) -> Mesh {
     if a.faces.is_empty() || b.faces.is_empty() || !bbox_overlap(a, b) {
         return boolean_impl(a, b, op, mend);
     }
-    let local = boolean_local(a, b, op, mend);
+    let local = boolean_local(a, b, op, mend, rl(0.0));
+    let size = fmin(span(a), span(b));
+    let near = size * SNAP;
     if let Some(r) = &local {
-        if is_watertight(r) || !(is_watertight(a) && is_watertight(b)) {
+        let whole = is_watertight(r);
+        if !whole && !(is_watertight(a) && is_watertight(b)) {
+            return local.unwrap();
+        }
+        // Edges far shorter than any the solids have: planes or corners that were meant to be
+        // one missed each other. The solid would be closed, but the slivers spoil later cuts.
+        let tiny = tiny_edges(r, near);
+        if whole && (!search || tiny <= tiny_edges(a, near).plus(tiny_edges(b, near))) {
+            return local.unwrap();
+        }
+        if search {
+            if op == Op::Intersect {
+                if let Some(q) = crate::ops::meet_convex(a, b) {
+                    // Two solids that only touch share no volume, just a flat leftover.
+                    if is_watertight(&q) && q.volume() > q.area() * near * 0.1 {
+                        return q;
+                    }
+                }
+            }
+            if let Some(c) = snapped(b, a, near, !whole) {
+                let ok = |m: &Mesh| tiny_edges(m, near) < tiny || !whole;
+                let v = r.volume();
+                for t in [false, true] {
+                    let m = if t { boolean_local(&tri_copy(a), &tri_copy(&c), op, mend, rl(0.0)) } else { boolean_local(a, &c, op, mend, rl(0.0)) };
+                    if let Some(m) = m {
+                        if let Some(q) = close_cracks(&m, size, v) {
+                            if ok(&q) {
+                                return joined(q, near);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if whole {
             return local.unwrap();
         }
     }
     // Long polygons that cross at grazing angles can leave cracks that their
     // triangles don't.
+    let mut cut: Option<Mesh> = None;
     if has_polygons(a) || has_polygons(b) {
-        if let Some(r) = boolean_local(&tri_copy(a), &tri_copy(b), op, mend) {
-            if is_watertight(&r) {
-                return r;
+        cut = boolean_local(&tri_copy(a), &tri_copy(b), op, mend, rl(0.0));
+        if let Some(r) = &cut {
+            if is_watertight(r) {
+                return cut.unwrap();
             }
         }
     }
     let bsp = boolean_impl(a, b, op, mend);
-    match local {
-        // Neither is closed: keep the one with fewer open edges.
-        Some(r) if !is_watertight(&bsp) && open_edges(&r) < open_edges(&bsp) => r,
+    if is_watertight(&bsp) || local.is_none() {
+        return bsp;
+    }
+    // Solids that only touch along an edge come apart in split_nonmanifold.
+    let mut parted = bsp.clone();
+    split_nonmanifold(&mut parted);
+    let mend = mend && !is_watertight(&parted);
+    if mend {
+        for m in [&local, &cut] {
+            if let Some(m) = m {
+                if let Some(r) = close_cracks(m, size, m.volume()) {
+                    return r;
+                }
+            }
+        }
+    }
+    // The one with fewer open edges.
+    let best = match local {
+        Some(r) if open_edges(&r) < open_edges(&bsp) => r,
         _ => bsp,
+    };
+    if !mend || !search {
+        return best;
+    }
+    // Every way to cut left it open. Most often two planes meant to be one were written with
+    // rounded numbers: too far apart to be the same, too near for a wall or a gap between them.
+    let volume = best.volume();
+    let (ta, tb) = (tri_copy(a), tri_copy(b));
+    for k in [3e-7, 1e-6, 3e-6, 1e-5, 3e-5] {
+        let close = size * k;
+        for (x, y) in [(a, b), (&ta, &tb)] {
+            if let Some(m) = boolean_local(x, y, op, mend, close) {
+                if let Some(r) = close_cracks(&m, size, volume) {
+                    return joined(r, close);
+                }
+            }
+        }
+    }
+    // Or move the second solid a little, so that nothing almost touches any more.
+    for k in [3e-7, 1e-6, 3e-6, 1e-5] {
+        let d = size * k;
+        for (x, y, z) in [(0.61, -0.47, 0.83), (-0.61, 0.47, -0.83), (0.83, 0.61, -0.47), (-0.47, -0.83, 0.61)] {
+            let c = b.transformed(&Mat::translate(v3(d * x, d * y, d * z)));
+            if let Some(m) = boolean_local(a, &c, op, mend, rl(0.0)) {
+                if let Some(r) = close_cracks(&m, size, volume) {
+                    return joined(r, d);
+                }
+            }
+        }
+    }
+    let mut best = best;
+    let (at, gap) = near_spot(&best, a, b);
+    best.near = Near { open: true, at, gap, ..Near::none() };
+    best
+}
+
+/// How far apart, for a solid of size 1, corners and planes meant to be one may lie.
+const SNAP: Real = rl(3e-5);
+
+/// Edges shorter than `near`.
+#[inline(never)]
+fn tiny_edges(m: &Mesh, near: Real) -> usize {
+    let mut n = 0usize;
+    for f in &m.faces {
+        let mut prev = (*m.verts.at((*f.at(f.len().minus(1))) as usize));
+        for i in f {
+            let p = (*m.verts.at(*i as usize));
+            if p.sub(prev).len2() < near * near {
+                n = n.plus(1);
+            }
+            prev = p;
+        }
+    }
+    n
+}
+
+/// `b` with its corners laid exactly on the corners, edges and planes of `a` they miss by less
+/// than `near`. None if there are none, or if `b` has details that small itself; with `loose`
+/// those are given up.
+fn snapped(b: &Mesh, a: &Mesh, near: Real, loose: bool) -> Option<Mesh> {
+    let n = b.verts.len();
+    let mut out = b.clone();
+    let mut moved = flags(n, false);
+    let mut fixed = flags(n, false);
+    let mut any = false;
+    // Corner on corner.
+    let mut grid = PGrid::with_capacity(near * 4.0, a.verts.len());
+    let mut i = 0;
+    while i < a.verts.len() {
+        grid.insert(a.verts[i], i.u32());
+        i += 1;
+    }
+    let mut taken = flags(a.verts.len(), false);
+    let mut i = 0;
+    while i < n {
+        let p = b.verts[i];
+        let (x0, y0, z0) = grid.key(p.sub(V3::splat(near)));
+        let (x1, y1, z1) = grid.key(p.add(V3::splat(near)));
+        let mut best: Option<(Real, u32)> = None;
+        let mut x = x0;
+        while x <= x1 {
+            let mut y = y0;
+            while y <= y1 {
+                let mut z = z0;
+                while z <= z1 {
+                    if let Some(l) = grid.get((x, y, z)) {
+                        for id in l {
+                            let d = (*a.verts.at(*id as usize)).sub(p).len();
+                            if d <= near && best.map_or(true, |x| d < x.0) {
+                                best = Some((d, *id));
+                            }
+                        }
+                    }
+                    z = z.plus(1);
+                }
+                y = y.plus(1);
+            }
+            x = x.plus(1);
+        }
+        if let Some((d, id)) = best {
+            if (*taken.at(id as usize)) && !loose {
+                return None;
+            }
+            (*taken.at_mut(id as usize)) = true;
+            (*fixed.at_mut(i)) = true;
+            if d > rl(0.0) {
+                (*out.verts.at_mut(i)) = (*a.verts.at(id as usize));
+                (*moved.at_mut(i)) = true;
+                any = true;
+            }
+        }
+        i += 1;
+    }
+    // Planes on planes: the faces of b that run along a face of a take its plane.
+    let pa = to_polys(a);
+    let pb = to_polys(b);
+    let ga = Grid::new(pa.iter().map(|p| poly_box(&p.0)).collect());
+    let mut walls: Vec<Vec<(V3, Real)>> = vec![Vec::new(); n];
+    for (p, fi) in &pb {
+        let (lo, hi) = poly_box(p);
+        for j in ga.query(lo, hi, near) {
+            let q = &(*pa.at(j as usize)).0;
+            if q.n.dot(p.n).abs() < rl(1.0 - 1e-6) || !p.v.iter().all(|v| (q.n.dot(*v) - q.w).abs() <= near) {
+                continue;
+            }
+            for v in (*b.faces.at(*fi)).iter() {
+                let w = &mut (*walls.at_mut(*v as usize));
+                if w.iter().all(|x| x.0.dot(q.n).abs() < rl(1.0 - 1e-6)) {
+                    w.push((q.n, q.w));
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        let w = &(*walls.at(i));
+        if !(*fixed.at(i)) && !w.is_empty() {
+            let p0 = (*b.verts.at(i));
+            let mut p = p0;
+            let mut k = 0;
+            while k < 60 {
+                let mut far = rl(0.0);
+                for (nw, d) in w {
+                    let e = nw.dot(p) - *d;
+                    far = fmax(far, e.abs());
+                    p = p.sub(nw.mul(e));
+                }
+                if far < near * 1e-9 {
+                    break;
+                }
+                k = k.plus(1);
+            }
+            let d = p.sub(p0).len();
+            if d > near * 1e-6 && d <= near * 2.0 {
+                (*out.verts.at_mut(i)) = p;
+                (*moved.at_mut(i)) = true;
+                any = true;
+            }
+        }
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    // A face with a moved corner may no longer be flat: then cut it into triangles.
+    let mut faces: Vec<Vec<u32>> = Vec::with_capacity(out.faces.len());
+    for f in &out.faces {
+        if f.len() < 4 || !f.iter().any(|v| (*moved.at(*v as usize))) {
+            faces.push(f.clone());
+            continue;
+        }
+        let one = lone_face(&out, f);
+        if let Some(p) = Poly::from_pts(one.verts.clone()) {
+            if p.v.iter().all(|v| (p.n.dot(*v) - p.w).abs() <= near * 1e-6) {
+                faces.push(f.clone());
+                continue;
+            }
+        }
+        let (vs, ts) = one.tri_mesh();
+        if vs.len() != f.len() {
+            return None;
+        }
+        for t in &ts {
+            faces.push(vec![(*f.at(t[0] as usize)), (*f.at(t[1] as usize)), (*f.at(t[2] as usize))]);
+        }
+    }
+    out.faces = faces;
+    if loose {
+        // Corners laid on the same one are one now.
+        weld(&mut out, near * 1e-6);
+        drop_flaps(&mut out);
+    }
+    Some(out)
+}
+
+/// The mesh, noting that faces up to `within` apart were taken as touching.
+#[inline(never)]
+fn joined(mut m: Mesh, within: Real) -> Mesh {
+    m.near = Near { joined: 1, within, ..Near::none() };
+    m
+}
+
+/// The diagonal of a mesh's bounding box.
+#[inline(never)]
+fn span(m: &Mesh) -> Real {
+    let (lo, hi) = m.bbox();
+    hi.sub(lo).len()
+}
+
+/// The vertices of edges that lack a partner running the other way, or have several.
+fn open_verts(m: &Mesh) -> Vec<bool> {
+    let mut es: Vec<(u64, u32, u32)> = Vec::new();
+    for f in &m.faces {
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let (u, v) = ((*f.at(i)), (*f.at((i.plus(1)) % k)));
+            es.push((if u < v { pkey(u, v) } else { pkey(v, u) }, u, v));
+            i = i.plus(1);
+        }
+    }
+    let mut ks: Vec<u64> = Vec::with_capacity(es.len());
+    for e in &es {
+        ks.push(e.0);
+    }
+    let ord = sort_order(&ks);
+    let mut out = flags(m.verts.len(), false);
+    let mut i = 0;
+    while i < ord.len() {
+        let e = (*es.at((*ord.at(i))));
+        let mut j = i;
+        let mut fw = 0usize;
+        while j < ord.len() && (*es.at((*ord.at(j)))).0 == e.0 {
+            if (*es.at((*ord.at(j)))).1 < (*es.at((*ord.at(j)))).2 {
+                fw = fw.plus(1);
+            }
+            j = j.plus(1);
+        }
+        if j.minus(i) != 2 || fw != 1 {
+            (*out.at_mut(e.1 as usize)) = true;
+            (*out.at_mut(e.2 as usize)) = true;
+        }
+        i = j;
+    }
+    out
+}
+
+/// The mesh made closed by splitting surfaces that only touch, or else by joining the ends of
+/// its open edges with each other, a little farther apart each time. None if that does not
+/// close it, or moves its volume away from `volume`.
+fn close_cracks(m: &Mesh, size: Real, volume: Real) -> Option<Mesh> {
+    if m.faces.is_empty() {
+        return None;
+    }
+    let slack = |e: Real| (m.area() * e + e * size * size) * 4.0 + volume.abs() * 1e-9;
+    for k in [0.0, 1e-7, 1e-6, 1e-5] {
+        let e = size * k;
+        let mut c = m.clone();
+        if k > 0.0 {
+            let only = open_verts(&c);
+            weld_some(&mut c, e, Some(&only));
+            fix_open_tjunctions(&mut c, e, &Vec::new());
+            drop_flaps(&mut c);
+        }
+        if !is_watertight(&c) {
+            split_nonmanifold(&mut c);
+        }
+        if is_watertight(&c) && (c.volume() - volume).abs() <= slack(fmax(e, size * 1e-6)) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// A point where `m`, cut from `a` and `b`, is open, and the distance between two nearly
+/// touching faces there, or 0.
+fn near_spot(m: &Mesh, a: &Mesh, b: &Mesh) -> (V3, Real) {
+    let open = open_verts(m);
+    let far = fmin(span(a), span(b)) * 1e-4;
+    let mut spot: Option<V3> = None;
+    let mut best: Option<(V3, Real)> = None;
+    let mut polys = to_polys(a);
+    polys.extend(to_polys(b));
+    let mut tried = 0usize;
+    let mut i = 0;
+    while i < m.verts.len() && tried < 32 {
+        if (*open.at(i)) {
+            tried = tried.plus(1);
+            let p = (*m.verts.at(i));
+            if spot.is_none() {
+                spot = Some(p);
+            }
+            let mut here: Vec<(V3, Real)> = Vec::new();
+            for (q, _) in &polys {
+                let (lo, hi) = poly_box(q);
+                if boxes_overlap(lo, hi, p, p, far) && (q.n.dot(p) - q.w).abs() <= far {
+                    here.push((q.n, q.w));
+                }
+            }
+            for (n1, w1) in &here {
+                for (n2, w2) in &here {
+                    let d = n1.dot(*n2);
+                    if d.abs() < rl(1.0 - 1e-7) {
+                        continue;
+                    }
+                    let g = (n1.dot(p) - *w1 - (n2.dot(p) - *w2) * (if d > rl(0.0) { rl(1.0) } else { rl(-1.0) })).abs();
+                    if g > far * 1e-5 && g <= far && best.map_or(true, |x| g > x.1) {
+                        best = Some((p, g));
+                    }
+                }
+            }
+        }
+        i = i.plus(1);
+    }
+    match (best, spot) {
+        (Some(x), _) => x,
+        (None, Some(p)) => (p, rl(0.0)),
+        _ => (V3::zero(), rl(0.0)),
     }
 }
 
@@ -2315,7 +2711,7 @@ const ON_OPP: u8 = 2;
 /// Splits polygon p by the planes of every polygon in `others` that crosses
 /// it. Fragments coplanar with an overlapping polygon are cut to its outline
 /// and tagged ON_SAME or ON_OPP.
-fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
+fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real, near: Real) -> Vec<(Poly, u8)> {
     let mut frags: Vec<(Poly, u8)> = vec![(p, ON_NONE)];
     for q in others {
         let pl = Plane { n: q.n, w: q.w };
@@ -2357,7 +2753,7 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
                         let mut cob = Vec::new();
                         let mut fr = Vec::new();
                         let mut bk = Vec::new();
-                        split(&ep, r, &mut cof, &mut cob, &mut fr, &mut bk);
+                        split(&ep, fmax(EPS, near), r, &mut cof, &mut cob, &mut fr, &mut bk);
                         outside_parts.extend(fr);
                         keep_in.extend(bk);
                         // Degenerate (coplanar with the edge plane) pieces: treat as outside.
@@ -2381,7 +2777,7 @@ fn split_local(p: Poly, others: &Vec<&Poly>, eps: Real) -> Vec<(Poly, u8)> {
             let mut cob = Vec::new();
             let mut fr = Vec::new();
             let mut bk = Vec::new();
-            split(&pl, f, &mut cof, &mut cob, &mut fr, &mut bk);
+            split(&pl, fmax(EPS, near), f, &mut cof, &mut cob, &mut fr, &mut bk);
             for x in fr {
                 next.push((x, tag));
             }
@@ -2471,13 +2867,14 @@ fn centroid(p: &Poly) -> V3 {
     }
 }
 
-/// Exact local boolean. None if the inputs are unsuitable.
-fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Option<Mesh> {
+/// Exact local boolean. None if the inputs are unsuitable. With `close` > 0, faces and points up
+/// to that far apart count as touching.
+fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool, close: Real) -> Option<Mesh> {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
-    let eps = 1e-9 * scale;
-    let pad = 1e-7 * scale;
+    let eps = fmax(1e-9 * scale, close);
+    let pad = fmax(1e-7 * scale, close * 2.0);
     let mut pa = to_polys(a);
     let mut pb = to_polys(b);
     let na = pa.len().u32();
@@ -2536,7 +2933,7 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Option<Mesh> {
             i += 1;
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
+        let frags = split_local(p.clone(), &crossing, eps, close);
         for (f, tag) in frags {
             let keep = if tag == ON_SAME {
                 op == Op::Union || op == Op::Intersect
@@ -2595,7 +2992,7 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Option<Mesh> {
             i += 1;
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
+        let frags = split_local(p.clone(), &crossing, eps, close);
         for (f, tag) in frags {
             if tag != ON_NONE {
                 continue; // coplanar parts are owned by A's side
@@ -2622,6 +3019,14 @@ fn boolean_local(a: &Mesh, b: &Mesh, op: Op, mend: bool) -> Option<Mesh> {
             }
         }
         i += 1;
+    }
+    if close > rl(0.0) {
+        // The two sides place a shared point up to `close` apart each.
+        let mut m = polys_mesh(out, &a.mat, a.smooth);
+        weld(&mut m, close * 3.0);
+        fix_tjunctions(&mut m, close * 3.0);
+        drop_flaps(&mut m);
+        return Some(m);
     }
     let merged = merge_fragments(out, &pa, true);
     Some(from_polys(merged, &a.mat, a.smooth, mend))
@@ -2940,7 +3345,7 @@ fn try_patch(a: &mut Mesh, b: &Mesh, closed: bool, tris: bool) -> bool {
             i = i.plus(1);
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
+        let frags = split_local(p.clone(), &crossing, eps, rl(0.0));
         for (f, tag) in frags {
             let keep = if tag == ON_SAME {
                 false
@@ -2988,7 +3393,7 @@ fn try_patch(a: &mut Mesh, b: &Mesh, closed: bool, tris: bool) -> bool {
             i = i.plus(1);
             continue;
         }
-        let frags = split_local(p.clone(), &crossing, eps);
+        let frags = split_local(p.clone(), &crossing, eps, rl(0.0));
         for (f, tag) in frags {
             if tag != ON_NONE {
                 continue;

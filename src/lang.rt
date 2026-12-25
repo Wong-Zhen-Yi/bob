@@ -8,7 +8,7 @@ use crate::math::*;
 use crate::memo::{is_time, mark, meshes, picture, Dig, Kept, Memo};
 use crate::mesh::*;
 use crate::ops;
-use crate::text::{bool_word, is, st, Fixed};
+use crate::text::{bool_word, is, st, Fixed, Small};
 
 // ------------------------------------------------------------------ lexer
 
@@ -1198,6 +1198,29 @@ fn to_pts3(v: &Value) -> Option<Vec<V3>> {
     }
 }
 
+/// The points of a hull argument; `look` becomes the first part, whose material the hull takes.
+fn hull_points(v: &Value, pts: &mut Vec<V3>, look: &mut Option<Mesh>) -> Result<(), String> {
+    match v {
+        Value::Mesh(m) => {
+            pts.extend(m.verts.iter().cloned());
+            if look.is_none() {
+                *look = Some((**m).clone());
+            }
+        }
+        Value::List(xs) => {
+            if let Some(p) = to_pts3(v) {
+                pts.extend(p);
+            } else {
+                for x in xs {
+                    hull_points(x, pts, look)?;
+                }
+            }
+        }
+        _ => return Err(st("hull: give parts or lists of points (x,y,z)")),
+    }
+    Ok(())
+}
+
 /// A list of placements: either one (x, y, z) or a list of them.
 #[inline(never)]
 fn placements(v: &Value) -> Option<Vec<V3>> {
@@ -1526,6 +1549,7 @@ impl Interp {
             None => parse(src)?,
         };
         let r = self.steps(&prog);
+        crate::limits::part("");
         if self.memo.on {
             self.memo.prog = Some(prog);
         }
@@ -1539,6 +1563,7 @@ impl Interp {
                     self.funcs.push(Func { name: name.clone(), params: params.clone(), body: body.clone() });
                 }
                 Stmt::Assign(name, e, line) => {
+                    crate::limits::part(name);
                     let vol = self.varies(e);
                     self.reads.clear();
                     self.made.clear();
@@ -1556,6 +1581,13 @@ impl Interp {
                         if mm.smooth == rl(0.0) && self.scene.default_smooth > rl(0.0) {
                             mm.smooth = self.scene.default_smooth;
                         }
+                        let near = std::mem::replace(&mut mm.near, Near::none());
+                        if near.joined > 0 {
+                            self.scene.log.push(cat!(name, ": ", near.joined, if near.joined == 1 { " cut" } else { " cuts" }, " met faces or corners that almost touch and took them as one (up to ", Small(near.within), " apart)"));
+                        }
+                        if near.open {
+                            self.scene.log.push(open_note(name, &near));
+                        }
                         if mm.mat.pin && mm.mat.bent && mm.rest.len() != mm.verts.len() {
                             self.scene.log.push(cat!(name, ": cut, joined or bevelled after bend(), so its pattern is not fixed to the bent shape; do bend() last"));
                         }
@@ -1568,6 +1600,7 @@ impl Interp {
                     }
                 }
                 Stmt::Expr(e, line) => {
+                    crate::limits::part(&cat!(Line(*line)));
                     self.eval(e).map_err(|m| cat!(Line(*line), ": ", m))?;
                 }
             }
@@ -2121,7 +2154,9 @@ impl Interp {
                 let sel = a.word(1, "edges", "all");
                 let w = a.num(2, "w", rl(0.1))?;
                 let segs = count_of(a, 3, "segs", if k == 7 { rl(4.0) } else { rl(1.0) }, 1.0, 64.0)?;
+                crate::limits::doing("its edges are rounded");
                 let b = ops::bevel(&m, &sel, w, segs);
+                crate::limits::doing("");
                 if b.left > 0 {
                     self.scene.log.push(cat!(name, ": ", b.left, " of ", b.edges, " edges left sharp (cutting them would open or split the solid)"));
                 }
@@ -2604,6 +2639,18 @@ fn binop(op: u8, a: Value, b: Value) -> Result<Value, String> {
     }
 }
 
+/// What to say about a cut that left closed solids open.
+#[inline(never)]
+fn open_note(name: &str, near: &Near) -> String {
+    let p = near.at;
+    let at = cat!("(", Fixed(p.x, 4), ", ", Fixed(p.y, 4), ", ", Fixed(p.z, 4), ")");
+    if near.gap > rl(0.0) {
+        cat!(name, ": NOT CLOSED near ", at, ": two faces there are only ", Small(near.gap), " apart, too near for a gap and too far to be one face. Write numbers meant to be equal with all their digits (10 or more), or keep faces at least 0.0001 of the part's size apart")
+    } else {
+        cat!(name, ": NOT CLOSED near ", at, ": the parts cut or joined there graze each other; move one of them a little")
+    }
+}
+
 #[inline(never)]
 fn bool_num(b: bool) -> Real {
     if b {
@@ -2902,6 +2949,58 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             }
             m
         }
+        "loft" => {
+            // Each outline is [(x, y), ...] at its height in z=, or [(x, y, z), ...] anywhere.
+            let e = "loft: give two or more outlines, [[(x,y),...],...] with their heights z=[...], or [[(x,y,z),...],...]";
+            let mut rings: Vec<Vec<V3>> = Vec::new();
+            if let Some(Value::List(xs)) = a.get(0, "outlines") {
+                for x in xs {
+                    rings.push(to_pts3(x).ok_or_else(|| st(e))?);
+                }
+            }
+            if let Some(Value::List(zs)) = a.get(1, "z") {
+                if zs.len() != rings.len() {
+                    return Err(cat!("loft: ", rings.len(), " outlines need as many heights in z, not ", zs.len()));
+                }
+                let mut i = 0;
+                while i < zs.len() {
+                    if let Value::Num(z) = &zs[i] {
+                        for p in (*rings.at_mut(i)).iter_mut() {
+                            p.z = *z;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            if rings.len() < 2 || rings[0].len() < 3 {
+                return Err(st(e));
+            }
+            if let Some(r) = rings.iter().find(|r| r.len() != rings[0].len()) {
+                return Err(cat!("loft: every outline needs the same number of points; these have ", rings[0].len(), " and ", r.len()));
+            }
+            let m = loft(&rings);
+            if m.volume() <= rl(0.0) || !report(&m).watertight {
+                return Err(st("loft: the outlines make no solid; give them all in the same direction and from the same corner, at different heights"));
+            }
+            m
+        }
+        "hull" => {
+            // Parts, lists of parts and lists of points, in any mix.
+            let mut pts: Vec<V3> = Vec::new();
+            let mut look: Option<Mesh> = None;
+            for v in a.pos.iter() {
+                hull_points(v, &mut pts, &mut look)?;
+            }
+            if pts.len() > 50000 {
+                return Err(cat!("hull: ", pts.len(), " points are too many (at most 50000)"));
+            }
+            let mut m = match ops::hull(&pts) { Some(m) => m, None => return Err(st("hull: needs parts or [(x,y,z), ...] that do not all lie in one plane")) };
+            if let Some(l) = look {
+                m.mat = l.mat.clone();
+                m.smooth = l.smooth;
+            }
+            m
+        }
         "arc_tube" => {
             let c = a.vec3(0, "center", V3::zero())?;
             let rx = a.num(99, "rx", rl(0.5))?;
@@ -2980,7 +3079,9 @@ name = expr | op(...) | ...   (lines may start with |; _tmp names stay local; de
 math: + - * / // % ** sqrt sin cos tan asin acos atan atan2 abs floor ceil round min max len sum range linspace zip pi radians degrees lerp(a,b,x) ease(x) clamp(x,lo,hi)
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h) sphere(r,segs=32,rings=16) icosphere(r,subdiv) torus(R,r) pipe(ro,ri,h)
- revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
+ revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h)
+ loft([[(x,y),...],[(x,y),...],...], z=[z0,z1,...]): solid through outlines with the same number of points, corner to corner; or [[(x,y,z),...],...]
+ hull(a, b, [(x,y,z),...], ...): smallest convex solid around parts and points   tube([(x,y,z),...],r) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
  terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  mirror gives the part and its mirror image as one part: b = a|mirror(x) holds both sides, and a, now a helper, is left out of pictures

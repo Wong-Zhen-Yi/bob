@@ -1,0 +1,86 @@
+// Limits for one part of a script: how long it may take and how much memory it may use. Two
+// surfaces that almost coincide can make a cut or a bevel run away; this ends it with a message
+// that names the part, instead of a program that never returns or takes the computer's memory.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::text::{st, Fixed};
+use crate::math::*;
+
+/// Bytes on the heap, kept by the host build's allocator (tools/cargo/main.rs); 0 without it.
+pub static HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// The part being worked on ("" between parts) and what is being done to it.
+#[derive(Drop)]
+struct Now {
+    part: String,
+    doing: String,
+    turn: usize,
+}
+
+static NOW: Mutex<Now> = Mutex::new(Now { part: String::new(), doing: String::new(), turn: 0 });
+
+/// Work on a part begins: its time starts here. An empty name stops the clock.
+#[unconfined]
+pub fn part(name: &str) {
+    if let Ok(mut n) = NOW.lock() {
+        n.part = st(name);
+        n.doing.clear();
+        n.turn = n.turn.wrapping_add(1);
+    }
+}
+
+/// What the current part is waiting for, for the message.
+#[unconfined]
+pub fn doing(what: &str) {
+    if let Ok(mut n) = NOW.lock() {
+        n.doing.clear();
+        n.doing.push_str(what);
+    }
+}
+
+/// Bytes in use: the allocator's count, or what Linux reports for the program.
+#[unconfined]
+fn in_use() -> usize {
+    let heap = HEAP.load(Ordering::Relaxed);
+    if heap > 0 {
+        return heap;
+    }
+    match std::fs::read_to_string("/proc/self/statm") {
+        Ok(s) => s.split(' ').nth(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0).saturating_mul(4096),
+        Err(_) => 0,
+    }
+}
+
+/// Waits until a part takes more than `seconds` or the program more than `megabytes` (0 = no
+/// limit) and gives the message. Never returns otherwise.
+#[unconfined]
+pub fn watch(seconds: usize, megabytes: usize) -> String {
+    let mut turn = usize::MAX;
+    let mut since = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (part, what, now) = match NOW.lock() {
+            Ok(n) => (n.part.clone(), n.doing.clone(), n.turn),
+            Err(_) => continue,
+        };
+        if now != turn {
+            turn = now;
+            since = std::time::Instant::now();
+        }
+        if part.is_empty() {
+            continue;
+        }
+        let took = since.elapsed().as_secs_f64();
+        let over = if seconds > 0 && took >= seconds as f64 {
+            cat!("it took longer than ", seconds, " s")
+        } else if megabytes > 0 && in_use() / 1048576 >= megabytes {
+            cat!("it needed more than ", megabytes, " MB of memory (after ", Fixed(rl(took), 1), " s)")
+        } else {
+            continue;
+        };
+        let what = if what.is_empty() { st("being built") } else { what };
+        return cat!(part, ": stopped while ", what, ": ", over, ". The usual causes: faces that almost touch (write numbers meant to be equal with all their digits, 10 or more, or keep faces at least 0.0001 of the part's size apart), or far too many segments. --part-seconds and --part-memory change the limits");
+    }
+}

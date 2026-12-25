@@ -3,7 +3,7 @@
 
 use crate::at::At;
 use crate::conv::Strict;
-use crate::real::Real;
+use crate::real::{rl, Real};
 
 /// A piece is taken by value, so a literal is passed in registers rather than through a static
 /// pointer to it (which would also need a relocation).
@@ -122,6 +122,23 @@ impl Piece for Fixed {
     #[inline(never)]
     fn put_to(self, out: &mut String) {
         let _ = std::fmt::Write::write_fmt(out, format_args!("{:.*}", self.1, self.0.0));
+    }
+}
+
+/// A small length to two figures, without an exponent: 0.0000015.
+#[derive(Clone, Copy)]
+pub struct Small(pub Real);
+
+impl Piece for Small {
+    #[inline(never)]
+    fn put_to(self, out: &mut String) {
+        let mut digits = 1;
+        let mut x = self.0.abs();
+        while x < rl(1.0) && digits < 15 {
+            x = x * 10.0;
+            digits += 1;
+        }
+        Fixed(self.0, digits).put_to(out);
     }
 }
 

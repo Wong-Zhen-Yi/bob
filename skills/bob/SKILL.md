@@ -21,6 +21,9 @@ pin = cyl(0.011, 0.04, segs=40) | mat("brass")
 - Run `bob codex --solid assembly.pipe` first. It prints **one JSON object**. Check the exit status, `ok` and `parts`. On failure use `error` to locate the bad part or line. Stdin works with `-`.
 - `--solid` asks for one closed shell with positive volume per named part. Omit it for deliberate multi-shell parts. Check `bbox_min`, `bbox_max`, `tris`, `components`, `boundary_edges` and `non_manifold_edges` against the design. Watertight pieces can still intersect each other. Check intended gaps in the assembled pose and at travel limits.
 - Read `log` after a bevel. A line such as `bevel: 1 of 198 edges left sharp` means that cutting those edges would have opened the solid. A slightly different `w` usually rounds them too.
+- Write numbers that are meant to be equal with all their digits (10 or more). Bob joins faces that miss each other by a few millionths of the part's size and says so in `log`; `NOT CLOSED near (x, y, z)` in `log` gives the place that needs exact numbers or a real gap.
+- A part that takes over 120 seconds, or the program over 3072 MB, stops with the part's name in `error`. Fix that part first; `--part-seconds` and `--part-memory` change the limits.
+- `loft([[(x,y),...],...], z=[...])` makes a solid through outlines with equally many points, `hull(a, b, ...)` the smallest convex solid around parts.
 - For booleans, make through-cutters extend beyond the surface. A union that touches only on an edge can leave non-manifold geometry. Review the profiles from the side before raising tessellation.
 
 ## Export and review

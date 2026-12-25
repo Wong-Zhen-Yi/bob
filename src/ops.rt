@@ -199,6 +199,12 @@ pub struct Bevel {
 /// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
 /// subtracting a profile prism along each edge.
 pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Bevel {
+    let mut b = bevel_cut(m, sel, w, segs);
+    b.mesh.near = m.near;
+    b
+}
+
+fn bevel_cut(m: &Mesh, sel: &str, w: Real, segs: usize) -> Bevel {
     let (lo, hi) = m.bbox();
     let tol = 1e-5 * fmax(hi.sub(lo).len(), rl(1.0));
     let es = chain(select_edges(m, sel), tol);
@@ -315,6 +321,9 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Bevel {
         return Bevel { mesh: m.clone(), edges: 0, left: 0, sound: true };
     }
     let r0 = report(m);
+    if !r0.watertight {
+        crate::limits::doing("its edges are rounded, and the part was not closed before that");
+    }
     let (mesh, left) = cut_edges(m, &es, &ws, segs, &cutters, &r0, true);
     let mut b = Bevel { sound: is_sound(&mesh, &r0), mesh, edges: cutters.len(), left };
     if !b.sound {
@@ -353,7 +362,7 @@ fn cut_edges(m: &Mesh, es: &Vec<(V3, V3, V3, V3)>, ws: &Vec<Real>, segs: usize, 
             used_patch = true;
             continue;
         }
-        let next = boolean(&out, c, if fill { Op::Union } else { Op::Subtract });
+        let next = boolean_once(&out, c, if fill { Op::Union } else { Op::Subtract });
         // A cutter that would open a closed solid is left out: every later cut
         // of an open mesh only opens it further, so an open mesh takes every cut unchecked.
         // So is a cut that would split off a piece, and a fill that would leave a loose
@@ -845,6 +854,209 @@ fn clip_convex(polys: Vec<Vec<V3>>, n: V3, w: Real) -> Vec<Vec<V3>> {
         }
     }
     out
+}
+
+/// The intersection of two convex solids, from their face planes alone: nothing in it depends on
+/// how nearly two faces coincide. None if one of them is not convex.
+pub fn meet_convex(a: &Mesh, b: &Mesh) -> Option<Mesh> {
+    if !is_convex_solid(a) || !is_convex_solid(b) {
+        return None;
+    }
+    let mut polys: Vec<Vec<V3>> = Vec::with_capacity(a.faces.len());
+    for f in &a.faces {
+        polys.push(f.iter().map(|i| (*a.verts.at(*i as usize))).collect());
+    }
+    for (n, w) in face_planes(b) {
+        polys = clip_convex(polys, n, w);
+    }
+    let mut out = Mesh::new();
+    out.mat = a.mat.clone();
+    out.smooth = a.smooth;
+    for p in polys {
+        let mut f = Vec::with_capacity(p.len());
+        for v in p {
+            f.push(out.add_vert(v));
+        }
+        out.faces.push(f);
+    }
+    crate::csg::cleanup(&mut out);
+    Some(out)
+}
+
+/// The smallest convex solid around the points, with whole polygons for faces. None if they lie
+/// in a plane. Found by turning a plane from each face about its edges onto the next points.
+pub fn hull(points: &Vec<V3>) -> Option<Mesh> {
+    let mut m = Mesh::new();
+    for p in points {
+        m.add_vert(*p);
+    }
+    let (lo, hi) = m.bbox();
+    let size = hi.sub(lo).len();
+    if m.verts.len() < 4 || !(size > rl(0.0)) {
+        return None;
+    }
+    let eps = size * 1e-9;
+    weld(&mut m, eps * 10.0);
+    let ps = std::mem::take(&mut m.verts);
+    // The first face: from the plane under the lowest point.
+    let mut a = ps[0];
+    for p in &ps {
+        if p.z < a.z {
+            a = *p;
+        }
+    }
+    let n0 = vf(0.0, 0.0, -1.0);
+    let mut face = plane_face(&ps, a, n0, eps);
+    if face.len() < 3 {
+        let (n1, b) = turn_plane(&ps, a, vf(1.0, 0.0, 0.0), n0, eps)?;
+        face = plane_face(&ps, a, n1, eps);
+        if face.len() < 3 {
+            let (n2, _) = turn_plane(&ps, a, b.sub(a).norm(), n1, eps)?;
+            face = plane_face(&ps, a, n2, eps);
+        }
+    }
+    if face.len() < 3 {
+        return None;
+    }
+    // Directed edges that have their face.
+    let mut done: Vec<Vec<u32>> = vec![Vec::new(); ps.len()];
+    let mut work: Vec<Vec<u32>> = vec![face];
+    while let Some(f) = work.pop() {
+        let k = f.len();
+        let mut i = 0;
+        let mut seen = false;
+        while i < k {
+            seen = seen || (*done.at((*f.at(i)) as usize)).contains(f.at((i + 1) % k));
+            i += 1;
+        }
+        if seen {
+            continue;
+        }
+        let corners: Vec<V3> = f.iter().map(|i| (*ps.at(*i as usize))).collect();
+        let n = newell(&corners);
+        let mut i = 0;
+        while i < k {
+            let (u, v) = (f[i], f[(i + 1) % k]);
+            (*done.at_mut(u as usize)).push(v);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < k {
+            let (u, v) = (f[i], f[(i + 1) % k]);
+            if !(*done.at(v as usize)).contains(&u) {
+                let pu = (*ps.at(u as usize));
+                if let Some((nn, _)) = turn_plane(&ps, pu, (*ps.at(v as usize)).sub(pu).norm(), n, eps) {
+                    let g = plane_face(&ps, pu, nn, eps);
+                    if g.len() >= 3 {
+                        work.push(g);
+                    }
+                }
+            }
+            i += 1;
+        }
+        m.faces.push(f);
+        if m.faces.len() > ps.len() * 4 {
+            return None;
+        }
+    }
+    // Only the corners in use.
+    let mut out = Mesh::new();
+    let mut at: Vec<u32> = vec![u32::MAX; ps.len()];
+    for f in &m.faces {
+        let mut nf = Vec::with_capacity(f.len());
+        for i in f {
+            if (*at.at(*i as usize)) == u32::MAX {
+                (*at.at_mut(*i as usize)) = out.add_vert((*ps.at(*i as usize)));
+            }
+            nf.push((*at.at(*i as usize)));
+        }
+        out.faces.push(nf);
+    }
+    if !is_watertight(&out) {
+        crate::csg::cleanup(&mut out);
+    }
+    if is_watertight(&out) && out.volume() > rl(0.0) { Some(out) } else { None }
+}
+
+/// Area-weighted normal of a polygon.
+fn newell(v: &Vec<V3>) -> V3 {
+    let mut n = V3::zero();
+    let mut i = 1;
+    while i.plus(1) < v.len() {
+        n = n.add((*v.at(i)).sub((*v.at(0))).cross((*v.at(i.plus(1))).sub((*v.at(0)))));
+        i = i.plus(1);
+    }
+    n.norm()
+}
+
+/// The plane through `a` along `e` that has every point behind it, turned from the one with
+/// normal `n`, and the point it meets.
+fn turn_plane(ps: &Vec<V3>, a: V3, e: V3, n: V3, eps: Real) -> Option<(V3, V3)> {
+    let into = n.cross(e).norm();
+    let mut best: Option<(Real, Real, V3, V3)> = None;
+    for p in ps {
+        let d = p.sub(a);
+        let (x, y) = (-d.dot(into), -d.dot(n));
+        let r = (x * x + y * y).sqrt();
+        if r <= eps * 10.0 {
+            continue;
+        }
+        // Of points in (nearly) the same direction the farthest gives the truest plane.
+        let ang = y.atan2(x);
+        let better = match &best {
+            None => true,
+            Some(b) => ang < b.0 - 1e-9 || (ang < b.0 + 1e-9 && r > b.1),
+        };
+        if better && ang > rl(-0.5) {
+            best = Some((ang, r, n.mul(x / r).sub(into.mul(y / r)), *p));
+        }
+    }
+    best.map(|b| (b.2.norm(), b.3))
+}
+
+/// The points on the plane through `a` with normal `n`, as its convex outline, counter-clockwise
+/// seen from outside.
+fn plane_face(ps: &Vec<V3>, a: V3, n: V3, eps: Real) -> Vec<u32> {
+    // Turned by an odd angle: points of a square or a grid then never tie along u.
+    let (p, q) = (perp(n), n.cross(perp(n)));
+    let u = p.mul(rl(0.7431)).add(q.mul(rl(0.6692))).norm();
+    let v = n.cross(u);
+    let mut on: Vec<(Real, Real, u32)> = Vec::new();
+    let mut i = 0;
+    while i < ps.len() {
+        let d = ps[i].sub(a);
+        if d.dot(n).abs() <= eps * 4.0 {
+            on.push((d.dot(u), d.dot(v), i.u32()));
+        }
+        i += 1;
+    }
+    let mut ks: Vec<u64> = Vec::with_capacity(on.len());
+    for p in &on {
+        ks.push(fkey(p.0));
+    }
+    let ord = sort_order(&ks);
+    // Two passes along u: the lower side, then the upper one back.
+    let mut out: Vec<(Real, Real, u32)> = Vec::new();
+    for back in [false, true] {
+        let base = out.len();
+        let mut j = 0;
+        while j < ord.len() {
+            let p = (*on.at((*ord.at(if back { ord.len() - 1 - j } else { j }))));
+            while out.len() >= base + 2 {
+                let (q, r) = (out[out.len() - 1], out[out.len() - 2]);
+                let side = (q.0 - r.0) * (p.1 - r.1) - (q.1 - r.1) * (p.0 - r.0);
+                let long = ((p.0 - r.0) * (p.0 - r.0) + (p.1 - r.1) * (p.1 - r.1)).sqrt();
+                if side > long * eps * 2.0 {
+                    break;
+                }
+                out.pop();
+            }
+            out.push(p);
+            j += 1;
+        }
+        out.pop();
+    }
+    out.iter().map(|p| p.2).collect()
 }
 
 /// Erosion of a convex solid by t (exact): intersect its face planes moved

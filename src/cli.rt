@@ -26,6 +26,9 @@ struct Opts {
     frames: usize,
     fps: usize,
     reuse: bool,
+    /// Limits for one part: seconds and megabytes, 0 for none.
+    part_seconds: usize,
+    part_memory: usize,
 }
 
 #[inline(never)]
@@ -83,12 +86,13 @@ fn usage() -> String {
         "bob - headless 3D modeling + lighting/rendering engine for AI agents\n\
          usage:\n  bob codex [--solid] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [SCRIPT|-]   (JSON, whole scene)\n  \
          bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--no-reuse] [SCRIPT|-]\n  \
-         bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version",
+         bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version\n\
+         each part may take 120 s and 3072 MB; --part-seconds N and --part-memory MB change that (0 = no limit)",
     )
 }
 
 fn parse_opts(args: &Vec<String>, start: usize, codex: bool) -> Result<Opts, String> {
-    let mut o = Opts { json: codex, outs: Vec::new(), renders: Vec::new(), scene: codex, solid: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, reuse: true };
+    let mut o = Opts { json: codex, outs: Vec::new(), renders: Vec::new(), scene: codex, solid: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, reuse: true, part_seconds: 120, part_memory: 3072 };
     let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
@@ -120,10 +124,12 @@ fn parse_opts(args: &Vec<String>, start: usize, codex: bool) -> Result<Opts, Str
                 o.renders.push(next(i)?);
                 i += 1;
             }
-            "--spp" | "--frames" | "--fps" => {
+            "--spp" | "--frames" | "--fps" | "--part-seconds" | "--part-memory" => {
                 let n = next(i)?.parse::<usize>().map_err(|_| cat!(a, " needs a number"))?;
                 match a {
                     "--spp" => o.spp = n,
+                    "--part-seconds" => o.part_seconds = n,
+                    "--part-memory" => o.part_memory = n,
                     _ if n == 0 => return Err(cat!(a, " must be at least 1")),
                     "--frames" => o.frames = n,
                     _ => o.fps = n,
@@ -467,6 +473,18 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let src = read_script(&o.script)?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
+    if o.part_seconds > 0 || o.part_memory > 0 {
+        let (s, mb, json) = (o.part_seconds, o.part_memory, o.json);
+        std::thread::spawn(move || {
+            let e = crate::limits::watch(s, mb);
+            if json {
+                say(&cat!("{\"ok\":false,\"error\":", Jq(&e), ",\"stopped\":true}\n"));
+            } else {
+                complain(&e);
+            }
+            std::process::exit(1);
+        });
+    }
     let mut it = Interp::new();
     // An animation keeps the solids that stay the same from frame to frame. A script says so with
     // render(frames=), which is only known once it has run, so its text decides.
