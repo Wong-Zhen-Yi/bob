@@ -118,6 +118,13 @@ a = radians(360 * frame / frames)
 camera((5 * sin(a), -5 * cos(a), 2), (0, 0, 1))
 ```
 
+A solid that comes out the same as in the frame before is reused, so build a part first and move or
+turn it last. `--no-reuse` builds every frame from scratch; the pictures are the same.
+
+Patterns, photos and wear are laid along the scene's axes by default and slide over a part that
+turns. Add `space=part` to `mat(...)` to fix them to the part. `bend([base, joint, tip], (rx, ry, rz),
+blend=0.1)` bends sleeves and hoses, pattern included.
+
 `lerp(a, b, x)`, `ease(x)` and `clamp(x, lo, hi)` help with timing. The output format follows the
 extension: `out.png` writes numbered frames, `out.gif` a looping GIF, and `out.y4m` a video that
 VLC and mpv play. To make an MP4:

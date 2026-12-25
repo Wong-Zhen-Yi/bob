@@ -13,3 +13,9 @@ render(size=(960,540), spp=64, tonemap="agx")
 - `render(frames=48, fps=24)` or the CLI equivalents re-evaluate the script for each frame. Use `t` in seconds or `frame` from zero. For one turn, pipe a part through `rot(0,0,360*frame/frames,origin=(0,0,0))`. For a one-shot move use `lerp(start, end, ease(frame/max(1,frames-1)))`.
 - A small sample costs less to inspect. Try `bob codex --render spin.gif --frames 8 --fps 8 --size 320x180 --spp 4 scene.pipe`. For production, numbered PNGs or Y4M avoid GIF palette loss. Use `ffmpeg -i spin.y4m -pix_fmt yuv420p -movflags +faststart spin.mp4` to encode.
 - Mesh exports use frame zero. For interactive motion, export separate nodes and put the timeline in the application or author animation tracks in a rigging tool.
+
+## Moving parts
+
+- Give every material on a moving part `space=part`. Without it patterns, photos, wear and brushing stay in place in the scene and slide over the part. `space=part` holds through `move`, `rot`, `at=`, `align` and `bend`.
+- Finish a part first and move it last: `plate = _shell|cut(...)|bevel(...)|mat(...)|rot(a[frame],0,0)|move(...)`. Bob then builds it once and only moves it in later frames.
+- For a sleeve, hose or neck use `bend([base, joint, tip], (rx,ry,rz), blend=m)` as the last shaping step.

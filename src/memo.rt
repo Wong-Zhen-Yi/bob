@@ -1,0 +1,273 @@
+// What an animation keeps from one frame to the next: the parsed script and the solids whose
+// inputs did not change. Every frame still runs the whole script; an expression marked by the
+// parser (`Expr::Keep`) is only worked out again when a value it reads is not the same.
+
+use crate::at::{At, AtMut};
+use crate::conv::Strict;
+use crate::lang::{Expr, Stmt, Value};
+use crate::math::*;
+use crate::mesh::*;
+use crate::text::is;
+
+/// A 128-bit fingerprint of a value.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Dig(u64, u64);
+
+impl Dig {
+    pub fn new() -> Dig {
+        Dig(0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f)
+    }
+    pub fn word(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(29);
+        self.1 = (self.1 ^ x.rotate_left(32)).wrapping_mul(0x9fb2_1c65_1e98_df25).rotate_left(37) ^ self.0;
+    }
+    pub fn dig(&mut self, d: Dig) {
+        self.word(d.0);
+        self.word(d.1);
+    }
+    fn num(&mut self, x: Real) {
+        self.word(x.0.to_bits());
+    }
+    fn vec(&mut self, p: V3) {
+        self.num(p.x);
+        self.num(p.y);
+        self.num(p.z);
+    }
+    #[inline(never)]
+    pub fn text(&mut self, s: &str) {
+        self.word(s.len() as u64);
+        for b in s.as_bytes() {
+            self.word(*b as u64);
+        }
+    }
+    /// `tex` = the pictures named so far, which a material refers to by number.
+    #[inline(never)]
+    pub fn value(&mut self, v: &Value, tex: &Vec<String>) {
+        match v {
+            Value::Num(x) => {
+                self.word(1);
+                self.num(*x);
+            }
+            Value::Str(s) => {
+                self.word(2);
+                self.text(s);
+            }
+            Value::List(xs) => {
+                self.word(3);
+                self.word(xs.len() as u64);
+                for x in xs {
+                    self.value(x, tex);
+                }
+            }
+            Value::Mesh(m) => {
+                self.word(4);
+                self.mesh(m, tex);
+            }
+            Value::Sym(s) => {
+                self.word(5);
+                self.text(s);
+            }
+            Value::None => self.word(6),
+        }
+    }
+    fn mesh(&mut self, m: &Mesh, tex: &Vec<String>) {
+        self.word(m.verts.len() as u64);
+        for p in &m.verts {
+            self.vec(*p);
+        }
+        self.word(m.faces.len() as u64);
+        for f in &m.faces {
+            self.word(f.len() as u64);
+            for i in f {
+                self.word(*i as u64);
+            }
+        }
+        self.word(m.rest.len() as u64);
+        for p in &m.rest {
+            self.vec(*p);
+        }
+        self.num(m.smooth);
+        // Every field of Material; a new one goes here too.
+        let t = &m.mat;
+        self.text(&t.name);
+        self.text(&t.shader);
+        for v in [t.color, t.emissive, t.color2, t.fx, t.edge, t.sss_radius, t.sss_color] {
+            self.vec(v);
+        }
+        for x in [t.alpha, t.metallic, t.roughness, t.emission_strength, t.transmission, t.ior, t.depth, t.clearcoat, t.sheen, t.shader_scale, t.bump, t.snow, t.lit, t.aniso, t.tscale, t.sss] {
+            self.num(x);
+        }
+        for x in t.frame.m {
+            self.num(x);
+        }
+        self.word(t.sk as u64);
+        self.word(t.pin as u64);
+        self.word(t.bent as u64);
+        for i in t.ti {
+            self.text(picture(i, tex));
+        }
+    }
+}
+
+/// The path of a material's picture number `i` (1 + its place in `tex`), "" for none.
+#[inline(never)]
+pub fn picture(i: u8, tex: &Vec<String>) -> &str {
+    if i == 0 {
+        return "";
+    }
+    match tex.get((i as usize).minus(1)) {
+        Some(s) => s.as_str(),
+        None => "",
+    }
+}
+
+/// A solid (or a list of them) with what working it out did to the scene besides.
+#[derive(Drop)]
+pub struct Kept {
+    pub key: Dig,
+    pub val: Value,
+    pub log: Vec<String>,
+    /// Parts it read, in order: they count as used.
+    pub reads: Vec<String>,
+    /// The three picture paths of each mesh in `val`.
+    pub pics: Vec<[String; 3]>,
+    /// The frame that last used it.
+    pub frame: usize,
+    /// What it was made from that is kept too: in use for as long as this is.
+    pub inner: Vec<(usize, Dig)>,
+}
+
+#[derive(Drop)]
+pub struct Memo {
+    /// False for a single picture, which has nothing to reuse.
+    pub on: bool,
+    pub prog: Option<Vec<Stmt>>,
+    /// By the number of the expression.
+    pub kept: Vec<Vec<Kept>>,
+    /// The names an expression reads, with the count of functions known when they were listed.
+    pub names: Vec<Option<(usize, Vec<String>)>>,
+    pub frame: usize,
+}
+
+impl Memo {
+    pub fn new() -> Memo {
+        Memo { on: false, prog: None, kept: Vec::new(), names: Vec::new(), frame: 0 }
+    }
+
+    /// The kept value of expression `id` with this key, noted as used by the current frame.
+    #[inline(never)]
+    pub fn touch(&mut self, id: usize, key: Dig) -> Option<&Kept> {
+        let frame = self.frame;
+        let i = self.kept.at(id).iter().position(|k| k.key == key)?;
+        self.kept.at_mut(id)[i].frame = frame;
+        let mut j = 0;
+        while j < self.kept.at(id)[i].inner.len() {
+            let (n, d) = self.kept.at(id)[i].inner[j];
+            for k in self.kept.at_mut(n).iter_mut() {
+                if k.key == d {
+                    k.frame = frame;
+                }
+            }
+            j += 1;
+        }
+        Some(&self.kept.at(id)[i])
+    }
+
+    /// Drops what the frame just finished did not use, so memory stays at about one frame's parts.
+    #[inline(never)]
+    pub fn next_frame(&mut self) {
+        let f = self.frame;
+        for ks in self.kept.iter_mut() {
+            ks.retain(|k| k.frame == f);
+        }
+        self.frame = f.plus(1);
+    }
+}
+
+/// The meshes in a value, in order.
+pub fn meshes<'a>(v: &'a mut Value, out: &mut Vec<&'a mut Mesh>) {
+    match v {
+        Value::Mesh(m) => out.push(&mut **m),
+        Value::List(xs) => {
+            for x in xs.iter_mut() {
+                meshes(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True for the names that differ from frame to frame unless the script gives them another meaning.
+#[inline(never)]
+pub fn is_time(n: &str) -> bool {
+    is(n, "t") || is(n, "frame") || is(n, "frames") || is(n, "fps")
+}
+
+/// Wraps every expression that may give a solid in `Expr::Keep`, numbered from `n`.
+pub fn mark(e: Expr, n: &mut usize) -> Expr {
+    let mut wrap = false;
+    let out = match e {
+        Expr::List(xs) => Expr::List(mark_all(xs, n)),
+        Expr::Comp(a, v, b, c) => {
+            let (a, b) = (mark_box(a, n), mark_box(b, n));
+            let c = match c {
+                Some(x) => Some(mark_box(x, n)),
+                None => None,
+            };
+            Expr::Comp(a, v, b, c)
+        }
+        Expr::Flat(a) => Expr::Flat(mark_box(a, n)),
+        Expr::Bin(op, a, b) => {
+            let (a, b) = (mark_box(a, n), mark_box(b, n));
+            wrap = solid(&a) && solid(&b);
+            Expr::Bin(op, a, b)
+        }
+        Expr::Neg(a) => Expr::Neg(mark_box(a, n)),
+        Expr::Not(a) => Expr::Not(mark_box(a, n)),
+        Expr::Call(f, xs, kw) => {
+            wrap = true;
+            let xs = mark_all(xs, n);
+            let mut out = Vec::with_capacity(kw.len());
+            for (k, v) in kw {
+                out.push((k, mark(v, n)));
+            }
+            Expr::Call(f, xs, out)
+        }
+        Expr::Index(a, b) => {
+            let (a, b) = (mark_box(a, n), mark_box(b, n));
+            Expr::Index(a, b)
+        }
+        Expr::Cond(a, b, c) => {
+            let (a, b, c) = (mark_box(a, n), mark_box(b, n), mark_box(c, n));
+            Expr::Cond(a, b, c)
+        }
+        other => other,
+    };
+    if !wrap {
+        return out;
+    }
+    let id = *n;
+    *n = id.plus(1);
+    Expr::Keep(id, Box::new(out))
+}
+
+fn mark_box(e: Box<Expr>, n: &mut usize) -> Box<Expr> {
+    Box::new(mark(*e, n))
+}
+
+fn mark_all(xs: Vec<Expr>, n: &mut usize) -> Vec<Expr> {
+    let mut out = Vec::with_capacity(xs.len());
+    for x in xs {
+        out.push(mark(x, n));
+    }
+    out
+}
+
+/// Whether an operand can be a solid at all; plain arithmetic is not worth looking up.
+fn solid(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::Str(_) | Expr::Neg(_) | Expr::Not(_) => false,
+        Expr::Bin(_, a, b) => solid(a) && solid(b),
+        _ => true,
+    }
+}

@@ -33,6 +33,7 @@ mod csg;
 mod export;
 mod lang;
 mod math;
+mod memo;
 mod mesh;
 mod ops;
 mod real;

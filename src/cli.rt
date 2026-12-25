@@ -25,6 +25,7 @@ struct Opts {
     quiet: bool,
     frames: usize,
     fps: usize,
+    reuse: bool,
 }
 
 #[inline(never)]
@@ -81,13 +82,13 @@ fn usage() -> String {
     st(
         "bob - headless 3D modeling + lighting/rendering engine for AI agents\n\
          usage:\n  bob codex [--solid] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [SCRIPT|-]   (JSON, whole scene)\n  \
-         bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [SCRIPT|-]\n  \
+         bob eval [--json] [--out FILE.glb|.stl|.obj]... [--render FILE.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--no-reuse] [SCRIPT|-]\n  \
          bob render --out FILE.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] SCRIPT\n  bob inspect FILE.stl|FILE.obj\n  bob spec\n  bob version",
     )
 }
 
 fn parse_opts(args: &Vec<String>, start: usize, codex: bool) -> Result<Opts, String> {
-    let mut o = Opts { json: codex, outs: Vec::new(), renders: Vec::new(), scene: codex, solid: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0 };
+    let mut o = Opts { json: codex, outs: Vec::new(), renders: Vec::new(), scene: codex, solid: false, spp: 0, size: (0, 0), script: st("-"), quiet: false, frames: 0, fps: 0, reuse: true };
     let mut i = start;
     while i < args.len() {
         let a = args[i].as_str();
@@ -105,6 +106,7 @@ fn parse_opts(args: &Vec<String>, start: usize, codex: bool) -> Result<Opts, Str
             "--quiet" | "-q" => o.quiet = true,
             "--scene" => o.scene = true,
             "--strict" | "--no-strict" => {}
+            "--no-reuse" => o.reuse = false,
             "--out" | "-o" => {
                 let v = next(i)?;
                 if v.ends_with(".png") || v.ends_with(".gif") || v.ends_with(".y4m") {
@@ -228,7 +230,10 @@ fn write_file(path: &str, data: &Vec<u8>) -> Result<(), String> {
 /// size and samples.
 #[inline(never)]
 fn eval_at(it: &mut Interp, src: &str, o: &Opts, f: usize, n: usize, fps: usize) -> Result<(), String> {
+    let mut memo = std::mem::replace(&mut it.memo, crate::memo::Memo::new());
+    memo.next_frame();
     *it = Interp::new();
+    it.memo = memo;
     it.time = [rl(f.f64()), rl(n.f64()), rl(fps.f64())];
     it.run(src)?;
     if o.solid {
@@ -463,6 +468,9 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
     let src = read_script(&o.script)?;
     let fps0 = if o.fps > 0 { o.fps } else { 30 };
     let mut it = Interp::new();
+    // An animation keeps the solids that stay the same from frame to frame. A script says so with
+    // render(frames=), which is only known once it has run, so its text decides.
+    it.memo.on = o.reuse && !o.renders.is_empty() && (o.frames > 1 || (o.frames == 0 && src.contains("frames")));
     let res = eval_at(&mut it, &src, o, 0, o.frames.max(1), fps0);
     let t_eval = t0.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = res {

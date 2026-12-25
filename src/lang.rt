@@ -5,6 +5,7 @@ use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
 use crate::csg::*;
 use crate::math::*;
+use crate::memo::{is_time, mark, meshes, picture, Dig, Kept, Memo};
 use crate::mesh::*;
 use crate::ops;
 use crate::text::{bool_word, is, st, Fixed};
@@ -241,6 +242,8 @@ pub enum Expr {
     Call(String, Vec<Expr>, Vec<(String, Expr)>),
     Index(Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// An expression that may give a solid, by number: an animation keeps its value (see memo).
+    Keep(usize, Box<Expr>),
 }
 
 impl Clone for Expr {
@@ -261,6 +264,7 @@ impl Clone for Expr {
             Expr::Call(f, xs, kw) => Expr::Call(st(f), xs.clone(), kw.clone()),
             Expr::Index(a, b) => Expr::Index(bxc(a), bxc(b)),
             Expr::Cond(a, b, c) => Expr::Cond(bxc(a), bxc(b), bxc(c)),
+            Expr::Keep(id, a) => Expr::Keep(*id, bxc(a)),
         }
     }
 }
@@ -671,7 +675,25 @@ impl Parser {
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0 };
-    p.program()
+    let mut out = Vec::new();
+    let mut n = 0;
+    for s in p.program()? {
+        out.push(match s {
+            Stmt::Assign(name, e, line) => Stmt::Assign(name, mark(e, &mut n), line),
+            Stmt::Def(name, params, body) => {
+                let mut ps = Vec::with_capacity(params.len());
+                for (k, d) in params {
+                    ps.push((k, match d {
+                        Some(d) => Some(mark(d, &mut n)),
+                        None => None,
+                    }));
+                }
+                Stmt::Def(name, ps, mark(body, &mut n))
+            }
+            other => other,
+        });
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ values
@@ -893,6 +915,14 @@ impl Scene {
         }
     }
 
+    /// Notes that a later statement reads the part `name`, which makes it a helper.
+    #[inline(never)]
+    fn mark_used(&mut self, name: &str) {
+        if self.part(name).is_some() && !self.used.iter().any(|u| u == name) {
+            self.used.push(st(name));
+        }
+    }
+
     #[inline(never)]
     pub fn part(&self, name: &str) -> Option<&Mesh> {
         for (n, m) in &self.parts {
@@ -942,13 +972,32 @@ struct Func {
 }
 
 #[derive(Drop)]
+struct Var {
+    name: String,
+    val: Value,
+    /// May differ from frame to frame.
+    vol: bool,
+    /// Fingerprint of `val`, once asked for.
+    dig: Option<Dig>,
+}
+
+#[derive(Drop)]
 pub struct Interp {
     pub scene: Scene,
-    vars: Vec<(String, Value)>,
+    vars: Vec<Var>,
     funcs: Vec<Func>,
     depth: usize,
     /// The frame being evaluated, the number of frames and frames a second.
     pub time: [Real; 3],
+    pub memo: Memo,
+    /// Inside an expression that is kept as a whole: nothing in it needs keeping.
+    whole: bool,
+    /// At the outermost expression of a statement.
+    top: bool,
+    /// Parts read since the outermost kept expression began.
+    reads: Vec<String>,
+    /// Expressions kept or found again in this statement.
+    made: Vec<(usize, Dig)>,
 }
 
 #[derive(Drop)]
@@ -956,9 +1005,22 @@ struct Args {
     pos: Vec<Value>,
     kw: Vec<(String, Value)>,
     fname: String,
+    /// For a script's own function: which of pos, then kw, may differ from frame to frame.
+    vol: Vec<bool>,
 }
 
 impl Args {
+    /// Whether the argument `get` gives may differ from frame to frame.
+    #[inline(never)]
+    fn varies(&self, i: usize, name: &str) -> bool {
+        let n = self.pos.len();
+        let k = match self.kw.iter().position(|a| a.0 == name) {
+            Some(k) => n.plus(k),
+            None if i < n => i,
+            None => return false,
+        };
+        self.vol.get(k).copied().unwrap_or(false)
+    }
     #[inline(never)]
     fn get(&self, i: usize, name: &str) -> Option<&Value> {
         for (k, v) in &self.kw {
@@ -1245,41 +1307,244 @@ pub fn axis_index(s: &str) -> usize {
 impl Interp {
     #[inline(never)]
     pub fn new() -> Interp {
-        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, time: [rl(0.0), rl(1.0), rl(30.0)] }
+        Interp { scene: Scene::new(), vars: Vec::new(), funcs: Vec::new(), depth: 0, time: [rl(0.0), rl(1.0), rl(30.0)], memo: Memo::new(), whole: false, top: false, reads: Vec::new(), made: Vec::new() }
     }
 
     fn lookup(&self, name: &str) -> Option<Value> {
+        self.find(name).map(|i| (*self.vars.at(i)).val.clone())
+    }
+
+    #[inline(never)]
+    fn find(&self, name: &str) -> Option<usize> {
         let mut i = self.vars.len();
         while i > 0 {
             i -= 1;
-            if (*self.vars.at(i)).0 == name {
-                return Some((*self.vars.at(i)).1.clone());
+            if (*self.vars.at(i)).name == name {
+                return Some(i);
             }
         }
         None
     }
 
-    fn set_var(&mut self, name: &str, v: Value) {
-        let mut i = self.vars.len();
-        while i > 0 {
-            i -= 1;
-            if (*self.vars.at(i)).0 == name {
-                (*self.vars.at_mut(i)).1 = v;
-                return;
+    fn push_var(&mut self, name: &str, val: Value, vol: bool) {
+        self.vars.push(Var { name: st(name), val, vol, dig: None });
+    }
+
+    /// Adds to `out` the names `e` reads, those its functions read included. What a loop or a
+    /// parameter list binds is left out, for a called function too: it sees its caller's names.
+    fn names(&self, e: &Expr, depth: usize, out: &mut Vec<String>) {
+        match e {
+            Expr::Num(_) | Expr::Str(_) => {}
+            Expr::Name(n) => {
+                if !out.iter().any(|o| o == n) {
+                    out.push(st(n));
+                }
+            }
+            Expr::List(xs) => {
+                for x in xs {
+                    self.names(x, depth, out);
+                }
+            }
+            Expr::Comp(body, vars, iter, filt) => {
+                self.names(iter, depth, out);
+                let mut own = Vec::new();
+                self.names(body, depth, &mut own);
+                if let Some(f) = filt {
+                    self.names(f, depth, &mut own);
+                }
+                add_free(own, |n| vars.iter().any(|v| v == n), out);
+            }
+            Expr::Flat(a) | Expr::Neg(a) | Expr::Not(a) | Expr::Keep(_, a) => self.names(a, depth, out),
+            Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+                self.names(a, depth, out);
+                self.names(b, depth, out);
+            }
+            Expr::Cond(a, b, c) => {
+                self.names(a, depth, out);
+                self.names(b, depth, out);
+                self.names(c, depth, out);
+            }
+            Expr::Call(f, xs, kw) => {
+                for x in xs {
+                    self.names(x, depth, out);
+                }
+                for (_, x) in kw {
+                    self.names(x, depth, out);
+                }
+                if let Some(func) = self.funcs.iter().find(|g| g.name == *f) {
+                    if depth > 12 {
+                        // Deep or endless recursion: count it as changing, which is always safe.
+                        if !out.iter().any(|o| is(o, "frame")) {
+                            out.push(st("frame"));
+                        }
+                        return;
+                    }
+                    let mut own = Vec::new();
+                    self.names(&func.body, depth.plus(1), &mut own);
+                    for (_, d) in &func.params {
+                        if let Some(d) = d {
+                            self.names(d, depth.plus(1), &mut own);
+                        }
+                    }
+                    add_free(own, |n| func.params.iter().any(|p| p.0 == *n), out);
+                }
             }
         }
-        self.vars.push((st(name), v));
+    }
+
+    /// Whether what `e` gives may differ from frame to frame.
+    #[inline(never)]
+    fn varies(&self, e: &Expr) -> bool {
+        if !self.memo.on || self.whole {
+            return false;
+        }
+        let mut ns = Vec::new();
+        self.names(e, 0, &mut ns);
+        ns.iter().any(|n| self.name_varies(n))
+    }
+
+    #[inline(never)]
+    fn name_varies(&self, n: &str) -> bool {
+        match self.find(n) {
+            Some(i) => (*self.vars.at(i)).vol,
+            None => is_time(n),
+        }
+    }
+
+    /// The value of the expression numbered `id`, from an earlier frame if all it reads is the
+    /// same. Kept are the largest expressions that don't depend on the time, and the value of a
+    /// whole statement whose variables may well hold still for a while.
+    fn eval_kept(&mut self, id: usize, e: &Expr) -> Result<Value, String> {
+        let top = self.top;
+        self.top = false;
+        if !self.memo.on || self.whole {
+            return self.eval(e);
+        }
+        while self.memo.names.len() <= id {
+            self.memo.names.push(None);
+            self.memo.kept.push(Vec::new());
+        }
+        let nf = self.funcs.len();
+        let names = match std::mem::take(self.memo.names.at_mut(id)) {
+            Some((k, ns)) if k == nf => ns,
+            _ => {
+                let mut ns = Vec::new();
+                self.names(e, 0, &mut ns);
+                ns
+            }
+        };
+        let steady = !names.iter().any(|n| self.name_varies(n));
+        let clock = names.iter().any(|n| is_time(n) && self.find(n).is_none());
+        let mut key = Dig::new();
+        key.word(nf as u64);
+        if steady || (top && !clock) {
+            for n in &names {
+                match self.find(n) {
+                    Some(i) => {
+                        let v = self.vars.at_mut(i);
+                        let d = match v.dig {
+                            Some(d) => d,
+                            None => {
+                                let mut d = Dig::new();
+                                d.value(&v.val, &self.scene.tex);
+                                v.dig = Some(d);
+                                d
+                            }
+                        };
+                        key.dig(d);
+                    }
+                    None => key.word(0),
+                }
+            }
+        }
+        *self.memo.names.at_mut(id) = Some((nf, names));
+        if !steady && (clock || !top) {
+            return self.eval(e);
+        }
+        let frame = self.memo.frame;
+        if let Some(k) = self.memo.touch(id, key) {
+            self.made.push((id, key));
+            let mut v = k.val.clone();
+            for l in &k.log {
+                self.scene.log.push(st(l));
+            }
+            // Pictures have the numbers of this frame.
+            let mut ms = Vec::new();
+            meshes(&mut v, &mut ms);
+            for (m, p) in ms.into_iter().zip(&k.pics) {
+                let mut j = 0;
+                while j < 3 {
+                    m.mat.ti[j] = tex_index(&p[j], &mut self.scene.tex);
+                    j += 1;
+                }
+            }
+            for r in &k.reads {
+                self.scene.mark_used(r);
+            }
+            return Ok(v);
+        }
+        let logs = self.scene.log.len();
+        let outer = std::mem::take(&mut self.reads);
+        let first = self.made.len();
+        // A statement that does change may still hold parts that never do: keep those as well.
+        self.whole = steady;
+        let r = self.eval(e);
+        self.whole = false;
+        let reads = std::mem::replace(&mut self.reads, outer);
+        for n in &reads {
+            self.reads.push(st(n));
+        }
+        let mut v = r?;
+        let mut pics = Vec::new();
+        {
+            let mut ms = Vec::new();
+            meshes(&mut v, &mut ms);
+            for m in ms {
+                let t = m.mat.ti;
+                pics.push([st(picture(t[0], &self.scene.tex)), st(picture(t[1], &self.scene.tex)), st(picture(t[2], &self.scene.tex))]);
+            }
+        }
+        if !pics.is_empty() {
+            let log = self.scene.log.iter().skip(logs).cloned().collect();
+            let inner = self.made.iter().skip(first).copied().collect();
+            self.made.push((id, key));
+            self.memo.kept.at_mut(id).push(Kept { key, val: v.clone(), log, reads, pics, frame, inner });
+        }
+        Ok(v)
+    }
+
+    fn set_var(&mut self, name: &str, val: Value, vol: bool) {
+        match self.find(name) {
+            Some(i) => *self.vars.at_mut(i) = Var { name: st(name), val, vol, dig: None },
+            None => self.push_var(name, val, vol),
+        }
     }
 
     pub fn run(&mut self, src: &str) -> Result<(), String> {
-        let prog = parse(src)?;
+        let prog = match self.memo.prog.take() {
+            Some(p) => p,
+            None => parse(src)?,
+        };
+        let r = self.steps(&prog);
+        if self.memo.on {
+            self.memo.prog = Some(prog);
+        }
+        r
+    }
+
+    fn steps(&mut self, prog: &Vec<Stmt>) -> Result<(), String> {
         for st in prog {
             match st {
                 Stmt::Def(name, params, body) => {
-                    self.funcs.push(Func { name, params, body });
+                    self.funcs.push(Func { name: name.clone(), params: params.clone(), body: body.clone() });
                 }
                 Stmt::Assign(name, e, line) => {
-                    let v = self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
+                    let vol = self.varies(e);
+                    self.reads.clear();
+                    self.made.clear();
+                    self.top = true;
+                    let v = self.eval(e).map_err(|m| cat!(Line(*line), ": ", m))?;
+                    self.top = false;
                     let v = match v {
                         Value::List(ref xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Mesh(_))) => {
                             mesh_val(to_mesh(&v).unwrap())
@@ -1295,15 +1560,15 @@ impl Interp {
                             self.scene.log.push(cat!(name, ": cut, joined or bevelled after bend(), so its pattern is not fixed to the bent shape; do bend() last"));
                         }
                         if !name.starts_with('_') {
-                            self.scene.set_part(&name, mm.clone());
+                            self.scene.set_part(name, mm.clone());
                         }
-                        self.set_var(&name, mesh_val(mm));
+                        self.set_var(name, mesh_val(mm), vol);
                     } else {
-                        self.set_var(&name, v);
+                        self.set_var(name, v, vol);
                     }
                 }
                 Stmt::Expr(e, line) => {
-                    self.eval(&e).map_err(|m| cat!(Line(line), ": ", m))?;
+                    self.eval(e).map_err(|m| cat!(Line(*line), ": ", m))?;
                 }
             }
         }
@@ -1312,13 +1577,15 @@ impl Interp {
 
     fn eval(&mut self, e: &Expr) -> Result<Value, String> {
         match e {
+            Expr::Keep(id, inner) => self.eval_kept(*id, inner),
             Expr::Num(v) => Ok(Value::Num(*v)),
             Expr::Str(s) => Ok(Value::Str(st(s))),
             Expr::Name(n) => {
                 if let Some(v) = self.lookup(n) {
                     if let Value::Mesh(_) = v {
-                        if self.scene.part(n).is_some() && !self.scene.used.iter().any(|u| u == n) {
-                            self.scene.used.push(st(n));
+                        self.scene.mark_used(n);
+                        if self.memo.on {
+                            self.reads.push(st(n));
                         }
                     }
                     return Ok(v);
@@ -1352,6 +1619,7 @@ impl Interp {
                 Ok(Value::List(out))
             }
             Expr::Comp(elem, vars, iter, filt) => {
+                let vol = self.varies(iter);
                 let it = self.eval(iter)?;
                 let xs = match it {
                     Value::List(xs) => xs,
@@ -1361,14 +1629,14 @@ impl Interp {
                 let mut out = Vec::new();
                 for x in xs {
                     if vars.len() == 1 {
-                        self.vars.push((st(&vars[0]), x));
+                        self.push_var(&vars[0], x, vol);
                     } else {
                         match x {
                             Value::List(parts) => {
                                 let mut i = 0;
                                 while i < vars.len() {
                                     let v = if i < parts.len() { parts[i].clone() } else { Value::None };
-                                    self.vars.push((st(&vars[i]), v));
+                                    self.push_var(&vars[i], v, vol);
                                     i += 1;
                                 }
                             }
@@ -1478,7 +1746,16 @@ impl Interp {
                 for (k, v) in kwargs {
                     kw.push((st(k), self.eval(v)?));
                 }
-                self.call(name, Args { pos, kw, fname: st(name) })
+                let mut vol = Vec::new();
+                if self.memo.on && !self.whole && self.funcs.iter().any(|f| f.name == *name) {
+                    for a in args {
+                        vol.push(self.varies(a));
+                    }
+                    for (_, v) in kwargs {
+                        vol.push(self.varies(v));
+                    }
+                }
+                self.call(name, Args { pos, kw, fname: st(name), vol })
             }
         }
     }
@@ -1489,23 +1766,27 @@ impl Interp {
         }
         let params = (*self.funcs.at(idx)).params.clone();
         let body = (*self.funcs.at(idx)).body.clone();
-        let mut bound: Vec<(String, Value)> = Vec::new();
+        let mut bound: Vec<(String, Value, bool)> = Vec::new();
         let mut i = 0;
         while i < params.len() {
             let (pname, dflt) = &params[i];
+            let mut vol = a.varies(i, pname);
             let v = match a.get(i, pname) {
                 Some(v) => v.clone(),
                 None => match dflt {
-                    Some(d) => self.eval(d)?,
+                    Some(d) => {
+                        vol = self.varies(d);
+                        self.eval(d)?
+                    }
                     None => return Err(missing(&a.fname, pname)),
                 },
             };
-            bound.push((st(pname), v));
+            bound.push((st(pname), v, vol));
             i += 1;
         }
         let mark = self.vars.len();
-        for b in bound {
-            self.vars.push(b);
+        for (name, v, vol) in bound {
+            self.push_var(&name, v, vol);
         }
         self.depth = self.depth.plus(1);
         let r = self.eval(&body);
@@ -2067,17 +2348,36 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
 /// 1 + the index in `tex` of the picture argument `name` (added if new); `old` without one.
 #[inline(never)]
 fn tex_arg(a: &Args, name: &str, tex: &mut Vec<String>, old: u8) -> u8 {
-    if let Some(Value::Str(f)) = a.kw(name) {
-        let mut i = 0;
-        while i < tex.len() && tex.at(i) != f {
-            i += 1;
-        }
-        if i == tex.len() {
-            tex.push(st(f));
-        }
-        return i.plus(1).min(255) as u8;
+    match a.kw(name) {
+        Some(Value::Str(f)) => tex_index(f, tex),
+        _ => old,
     }
-    old
+}
+
+/// 1 + the index in `tex` of picture `f`, added if new; 0 for no picture ("").
+#[inline(never)]
+fn tex_index(f: &String, tex: &mut Vec<String>) -> u8 {
+    if f.is_empty() {
+        return 0;
+    }
+    let mut i = 0;
+    while i < tex.len() && tex.at(i) != f {
+        i += 1;
+    }
+    if i == tex.len() {
+        tex.push(st(f));
+    }
+    i.plus(1).min(255) as u8
+}
+
+/// Adds the names not bound here and not there yet.
+#[inline(never)]
+fn add_free<F: Fn(&String) -> bool>(own: Vec<String>, bound: F, out: &mut Vec<String>) {
+    for n in own {
+        if !bound(&n) && !out.iter().any(|o| *o == n) {
+            out.push(n);
+        }
+    }
 }
 
 /// Named material presets, applied before explicit parameters.
@@ -2683,6 +2983,8 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz) degrees):
  revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) polygon(n,r,h) tube([(x,y,z),...],r) arc_tube(center=,rx=,rz=,start=,end=,r=) plane(sx,sy)
  terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
 Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) array(n,step) radial(n,r=,axis=)
+ mirror gives the part and its mirror image as one part: b = a|mirror(x) holds both sides, and a, now a helper, is left out of pictures
+  (but not of --scene and codex files); for the other side alone use b = a|scale(-1,1,1)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all, w, segs=1) shell(t,open_top=true) solidify(t) subsurf(levels)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bend([base,joint,...,tip], [(rx,ry,rz),...], blend=m): turns everything past each joint, smoothly within blend of it (sleeves, hoses, necks); do it
@@ -2690,7 +2992,7 @@ Ops: add(b,at=) cut(b,at=) intersect(b)  (also a+b, a-b, a*b)  mirror(x|y|z) arr
  smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
 Materials (Principled BSDF): mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=,
  emissive=(r,g,b), emission=strength, shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple (water streaks; bump=8), color2=, scale=, bump=, lit=, round=m, wear=, dirt=)
- texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (Radiance .hdr; tools/totex.py converts photos) boxed onto any mesh, tiles tscale metres wide; color= tints, bump= is the height map's strength (it may be the texture= file)
+ texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (Radiance .hdr, packed or plain; tools/totex.py converts photos) boxed onto any mesh, tiles tscale metres wide; color= tints, bump= is the height map's strength (it may be the texture= file)
  space=world|part: world (default) lays patterns, photos, wear and brushing along the scene's axes, so they slide over a part that turns
   (photos also over one that moves); part fixes them to the part through move, rot, at=, align and bend, before or after mat.
   Use part for anything animated. A scale() after mat(space=part) stretches the pattern too, one before it does not
@@ -2712,8 +3014,10 @@ Lighting: light("point"|"spot"|"area"|"sun", at=, dir=|look=, color=, power=W, r
  lens=0..1: what a real camera adds: cos^4 vignetting, lateral chromatic aberration at the edges, fine film grain
  ground(color=, roughness=, shader=...)
 Animation: render(frames=1, fps=30) runs the script once a frame with t (seconds), frame (0..frames-1), frames and fps set
+ Solids whose inputs are the same as in the frame before are reused, so move or turn a finished part last; --no-reuse builds every frame afresh
  (t=0 frame=0 frames=1 fps=30 otherwise); animate anything with them: rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0))
  f.png writes f_0000.png f_0001.png ...; f.gif a looping GIF; f.y4m raw video (ffmpeg -i f.y4m f.mp4); --out glb|stl|obj is frame 0
+Files: eval --out writes only the last part of the script; add --scene for all of them, as bob codex does
 CLI: bob codex [--solid] [options] [script|-] exports the whole scene and prints one JSON result. --solid requires one closed shell per named part.
- bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [script|-]
+ bob eval [--json] [--out f.glb|.stl|.obj]... [--render f.png|.gif|.y4m] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--no-reuse] [script|-]
  bob render --out f.png|.gif|.y4m [--spp N] [--size WxH] [--frames N] [--fps F] script   bob inspect f.stl|f.obj   bob spec   bob version"#;
