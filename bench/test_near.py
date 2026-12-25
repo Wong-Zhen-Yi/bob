@@ -157,6 +157,12 @@ class NearTests(unittest.TestCase):
 class LimitTests(unittest.TestCase):
     BIG = "ok = box(1,1,1)\nhuge = sphere(1,segs=1500,rings=1500) - sphere(.9,segs=1500,rings=1500)\n"
 
+    def test_very_long_expression(self):
+        # Windows gives a program little stack by itself.
+        out = bob("a = box(9,9,1)" + "|move(0.001,0,0)" * 4000)
+        self.assertTrue(out["ok"])
+        self.assertAlmostEqual(out["parts"]["a"]["bbox_min"][0], -0.5, places=6)
+
     def test_time(self):
         start = time.time()
         r = bob(self.BIG, "--part-seconds", "1")

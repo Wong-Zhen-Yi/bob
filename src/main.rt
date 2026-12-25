@@ -43,5 +43,13 @@ mod text;
 
 #[unconfined]
 fn main() {
-    cli::run();
+    // Long scripts nest deeply, and Windows gives the first thread only 1 MB of stack.
+    match std::thread::Builder::new().stack_size(64 << 20).spawn(cli::run) {
+        Ok(work) => {
+            if work.join().is_err() {
+                std::process::exit(101);
+            }
+        }
+        Err(_) => cli::run(),
+    }
 }
