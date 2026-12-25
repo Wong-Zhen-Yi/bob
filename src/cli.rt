@@ -269,19 +269,29 @@ fn numbered(path: &str, k: usize) -> String {
 
 
 /// Reads the pictures the scene names (paths from the working directory): the textures, then
-/// the environment.
+/// the environment. `kept` holds those of the frame before, which it takes instead of the file.
 #[unconfined]
-fn load_images(sc: &mut Scene) -> Result<(), String> {
+fn load_images(sc: &mut Scene, kept: &mut Vec<(String, Img)>) -> Result<(), String> {
     sc.tex.push(st(&sc.world.hdri));
+    sc.tex.retain(|f| !f.is_empty());
     for f in &sc.tex {
-        if !f.is_empty() {
-            match std::fs::read(f).ok().and_then(|d| decode_hdr(&d)) {
-                Some((w, h, px)) => sc.images.push(Img { w, h, px }),
-                None => return Err(cat!("can't read the picture ", f, " (Radiance .hdr)")),
-            }
-        }
+        let img = match kept.iter().position(|k| k.0 == *f) {
+            Some(i) => kept.swap_remove(i).1,
+            None => read_picture(f)?,
+        };
+        sc.images.push(img);
     }
+    kept.clear();
     Ok(())
+}
+
+#[unconfined]
+fn read_picture(f: &str) -> Result<Img, String> {
+    let d = std::fs::read(f).map_err(|e| cat!("can't open the picture ", f, " (paths start at the working directory): ", e))?;
+    match decode_hdr(&d) {
+        Ok((w, h, px)) => Ok(Img { w, h, px }),
+        Err(e) => Err(cat!("can't use the picture ", f, ": ", e)),
+    }
 }
 
 /// The byte at `i`, or 0 past the end.
@@ -293,10 +303,13 @@ fn byte(b: &[u8], i: usize) -> usize {
     }
 }
 
-/// Radiance .hdr (run-length scanlines, as every current tool writes them), in linear light.
+/// Radiance .hdr in linear light: run-length scanlines, as most tools write them, or plain pixels.
 #[inline(never)]
-fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+fn decode_hdr(b: &[u8]) -> Result<(usize, usize, Vec<V3>), String> {
     let g = |i: usize| byte(b, i);
+    if g(0) != 35 || g(1) != 63 {
+        return Err(st("not a Radiance .hdr picture (tools/totex.py converts photos)"));
+    }
     let mut i = 2usize;
     // The resolution line follows the blank line that ends the header.
     while i < b.len() && (g(i) != 10 || g(i.plus(1)) != 10) {
@@ -317,38 +330,52 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     }
     i = i.plus(1);
     let (w, h) = (nums[1], nums[0]);
+    if w.min(h) < 2 {
+        return Err(st("its header gives no size of at least 2x2"));
+    }
     // Run-length data packs at most 16 pixels a byte, so a bigger size is a corrupt header.
-    if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
-        return None;
+    if w.times(h) > b.len().times(16) {
+        return Err(st("the file is cut short"));
+    }
+    // A run-length scanline starts with 2, 2 and its width; anything else is plain pixels.
+    let coded = g(i) == 2 && g(i.plus(1)) == 2 && g(i.plus(2)).times(256).plus(g(i.plus(3))) == w;
+    if !coded && b.len().saturating_sub(i) < w.times(h).times(4) {
+        return Err(st("the file is cut short, or packed in the oldest run-length code"));
     }
     let mut px: Vec<V3> = Vec::with_capacity(w.times(h));
     // One scanline, channel by channel.
     let mut sl = vec![0usize; w.times(4)];
     while px.len() < w.times(h) {
-        if i > b.len() {
-            return None;
-        }
-        if g(i) != 2 || g(i.plus(1)) != 2 {
-            return None;
-        }
-        i = i.plus(4);
-        let mut j = 0;
-        while j < sl.len() && i <= b.len() {
-            let c = g(i);
-            i = i.plus(1);
-            let run = c > 128;
-            let mut n = if run { c - 128 } else { c };
-            while n > 0 && j < sl.len() {
-                *sl.at_mut(j) = g(i);
-                if !run {
+        if coded {
+            if g(i) != 2 || g(i.plus(1)) != 2 {
+                return Err(st("the file is cut short or damaged"));
+            }
+            i = i.plus(4);
+            let mut j = 0;
+            while j < sl.len() && i <= b.len() {
+                let c = g(i);
+                i = i.plus(1);
+                let run = c > 128;
+                let mut n = if run { c - 128 } else { c };
+                while n > 0 && j < sl.len() {
+                    *sl.at_mut(j) = g(i);
+                    if !run {
+                        i = i.plus(1);
+                    }
+                    j += 1;
+                    n -= 1;
+                }
+                if run {
                     i = i.plus(1);
                 }
+            }
+        } else {
+            let mut j = 0;
+            while j < sl.len() {
+                *sl.at_mut((j % 4).times(w).plus(j / 4)) = g(i.plus(j));
                 j += 1;
-                n -= 1;
             }
-            if run {
-                i = i.plus(1);
-            }
+            i = i.plus(sl.len());
         }
         let mut x = 0;
         while x < w {
@@ -358,14 +385,14 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
             x += 1;
         }
     }
-    Some((w, h, px))
+    Ok((w, h, px))
 }
 
 /// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
 /// writes it to every picture and video the command line names; gives the render's statistics.
 #[unconfined]
 #[inline(never)]
-fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
+fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>, kept: &mut Vec<(String, Img)>) -> Result<String, String> {
     if n > 1 {
         eval_at(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
     }
@@ -383,7 +410,7 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     if sc.render.spp > 1 << 16 {
         return Err(st("render: spp is at most 65536"));
     }
-    load_images(sc)?;
+    load_images(sc, kept)?;
     // Renders show every finished part. Parts that only fed another
     // part (helpers) are left out, unless --scene asks for everything.
     let mut all: Vec<&Mesh> = Vec::new();
@@ -397,6 +424,9 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     }
     let start = std::time::Instant::now();
     let img = render::render(sc, &all, || rl(start.elapsed().as_secs_f64()) * 1000.0);
+    for (f, p) in std::mem::take(&mut sc.tex).into_iter().zip(std::mem::take(&mut sc.images)) {
+        kept.push((f, p));
+    }
     for path in &o.renders {
         let (w, h, px) = (img.w, img.h, &img.rgb);
         let mut f = st(path);
@@ -476,9 +506,10 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
         written.push(st(path));
     }
     let mut render_stats = String::new();
+    let mut kept: Vec<(String, Img)> = Vec::new();
     let mut k = 0;
     while k < n && !o.renders.is_empty() {
-        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
+        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written, &mut kept)?;
         k += 1;
     }
     let sc = &it.scene;
